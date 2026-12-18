@@ -7,10 +7,17 @@ correction can't nudge a pixel across the threshold.
 
 Two products per light frame, cached to disk and never recomputed downstream:
 
-  overburn  (H, W) bool   -- decoded >= RAW_OVERBURN_HI. The only hard exclusion: a
-                            saturated pixel's true value is lost, so we drop it from the
+  overburn  (H, W) bool   -- ANY color channel >= RAW_OVERBURN_HI, dilated by
+                            OVERBURN_DILATE_PX. The only hard exclusion: a saturated
+                            pixel's true value is lost, so we drop it from the
                             within-exposure average outright, not just down-weight it.
-  weight    (H, W) float  -- a continuous window over the same decoded value (see
+                            Per channel, not on the gray mean: in the corona G is ~1.6x R
+                            and ~3-4x B, so G clips while the gray mean is only ~0.63 --
+                            a gray threshold let gray 0.63..0.99 (silently compressed by
+                            the clipped G) into the merge with full weight. The dilation
+                            covers demosaic spreading a clipped G photosite into its
+                            neighbours' interpolated values.
+  weight    (H, W) float  -- a continuous window over the BRIGHTEST channel (see
                             `window`): full trust in the middle of the range, tapering
                             to a small floor near 0 and RAW_OVERBURN_HI. This is the
                             merge weight -- not anything derived from calibrated
@@ -31,7 +38,9 @@ import tqdm
 
 from eclipse_v9.inputs import _decode_nef_linear
 
-RAW_OVERBURN_HI = 0.99       # decoded raw fraction at/above which a pixel is saturated
+RAW_OVERBURN_HI = 0.99       # decoded raw fraction at/above which a channel is saturated
+OVERBURN_DILATE_PX = 2       # grow the overburn mask by this much (demosaic spreading)
+MEASURE_VERSION = 2          # bump when overburn/weight change; stale cache entries are redone
 WINDOW_LO = 0.0
 WINDOW_PLATEAU = 0.5         # fraction of [lo, hi] held at full weight; the outer quarters
                               # taper smoothly (Tukey-style) instead of a hard cutoff
@@ -52,12 +61,41 @@ def window(x: np.ndarray, lo: float, hi: float, plateau: float = WINDOW_PLATEAU)
     return np.where((u > 0.0) & (u < 1.0), w, 0.0) + WINDOW_EPS
 
 
+def _decode_nef_rgb16(path: Path) -> np.ndarray:
+    """(H, W, 3) uint16 -- the exact postprocess `inputs._decode_nef_linear` uses, before
+    it averages the channels."""
+    import rawpy
+    with rawpy.imread(str(path)) as raw:
+        return raw.postprocess(
+            gamma=(1, 1), no_auto_bright=True, output_bps=16,
+            user_wb=[1.0, 1.0, 1.0, 1.0], user_flip=0,
+        )
+
+
 def decode_and_measure(path: Path):
-    """(decoded, overburn, weight) for one light NEF, straight off the unmodified raw."""
-    decoded = _decode_nef_linear(path)
-    overburn = decoded >= RAW_OVERBURN_HI
-    weight = window(decoded, WINDOW_LO, RAW_OVERBURN_HI).astype(np.float32)
+    """(decoded, overburn, weight) for one light NEF, straight off the unmodified raw.
+
+    `decoded` is bit-identical to `inputs._decode_nef_linear` (same postprocess, same
+    float32 channel mean / 65535); only overburn and weight look at the channels.
+    """
+    from scipy.ndimage import binary_dilation
+    rgb = _decode_nef_rgb16(path)
+    decoded = rgb.astype(np.float32).mean(axis=2) / 65535.0
+    brightest = rgb.max(axis=2).astype(np.float32) / 65535.0
+    overburn = brightest >= RAW_OVERBURN_HI
+    if OVERBURN_DILATE_PX > 0:
+        k = 2 * OVERBURN_DILATE_PX + 1
+        overburn = binary_dilation(overburn, structure=np.ones((k, k), dtype=bool))
+    weight = window(brightest, WINDOW_LO, RAW_OVERBURN_HI).astype(np.float32)
     return decoded, overburn, weight
+
+
+def _cached_ok(cache_dir: Path, ii) -> bool:
+    path = _cache_path(cache_dir, ii)
+    if not path.is_file():
+        return False
+    with np.load(path) as z:
+        return "measure_version" in z.files and int(z["measure_version"]) == MEASURE_VERSION
 
 
 def _cache_path(cache_dir: Path, ii) -> Path:
@@ -72,14 +110,15 @@ def run(light_infos, cache_dir: Path) -> None:
     """Decode + measure every light frame not already cached. Idempotent."""
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    todo = [ii for ii in light_infos if not _cache_path(cache_dir, ii).is_file()]
-    print(f"rawprep: {len(light_infos) - len(todo)} frame(s) already cached, "
-          f"{len(todo)} to decode")
+    todo = [ii for ii in light_infos if not _cached_ok(cache_dir, ii)]
+    print(f"rawprep: {len(light_infos) - len(todo)} frame(s) already cached "
+          f"(measure v{MEASURE_VERSION}), {len(todo)} to decode")
     for ii in tqdm.tqdm(todo, desc="rawprep decode"):
         decoded, overburn, weight = decode_and_measure(ii.path)
         np.savez(
             _cache_path(cache_dir, ii),
             decoded=decoded.astype(np.float32), overburn=overburn, weight=weight,
+            measure_version=np.int64(MEASURE_VERSION),
         )
 
 

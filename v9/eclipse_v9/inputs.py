@@ -74,6 +74,7 @@ class NefSource:
 
     _calib = None
     _corrections: dict | None = None
+    _lin_lut: tuple | None = None    # (lin_z, lin_x) torch tensors per device, see set_calibration
 
     def __init__(self, nef_dir):
         # nef_dir is the my_raws/-style parent holding lights/ and darks/; the actual
@@ -156,6 +157,31 @@ class NefSource:
         """
         self._calib = calib_result
         self._corrections = calib_result.correction_by_exposure()
+        # Modes that fit a response curve to be applied (calib mode "torch") carry a
+        # stored -> linear LUT; for the others the stored value is already linear.
+        lin_z = getattr(calib_result, "lin_z", None)
+        lin_x = getattr(calib_result, "lin_x", None)
+        self._lin_lut = None if lin_z is None else (np.asarray(lin_z), np.asarray(lin_x))
+        self._lin_lut_dev = {}
+
+    def _linearize(self, z: torch.Tensor):
+        """(x, dx/dz): stored value -> linear value via the calibration's LUT, piecewise
+        linear, extrapolated linearly past both ends. Identity if there is no LUT."""
+        if self._lin_lut is None:
+            return z, None
+        key = str(z.device)
+        if key not in self._lin_lut_dev:
+            lz, lx = self._lin_lut
+            self._lin_lut_dev[key] = (
+                torch.as_tensor(lz, dtype=torch.float64, device=z.device),
+                torch.as_tensor(lx, dtype=torch.float64, device=z.device),
+            )
+        lz, lx = self._lin_lut_dev[key]
+        zd = z.to(torch.float64)
+        i = torch.clamp(torch.searchsorted(lz, zd) - 1, 0, lz.numel() - 2)
+        slope = (lx[i + 1] - lx[i]) / (lz[i + 1] - lz[i])
+        x = lx[i] + (zd - lz[i]) * slope
+        return x.to(z.dtype), slope.to(z.dtype)
 
     def exposure_correction(self, ii) -> float:
         """c_k for this frame's exposure; 1.0 for exposures the calibration never saw."""
@@ -184,8 +210,12 @@ class NefSource:
         t_eff = self.effective_exposure(ii)
         assert t_eff > 0, (ii.path, t_eff)
 
-        radiance = signal / t_eff
-        var = (signal.clamp(min=0.0) / GAIN_E_PER_UNIT + READ_SIGMA ** 2) / (t_eff ** 2)
+        var_signal = signal.clamp(min=0.0) / GAIN_E_PER_UNIT + READ_SIGMA ** 2
+        linear, slope = self._linearize(signal)
+        if slope is not None:
+            var_signal = var_signal * slope * slope      # noise through the inverted curve
+        radiance = linear / t_eff
+        var = var_signal / (t_eff ** 2)
         usable = ~self.load_overburn(ii, device)
         return radiance, var, usable
 

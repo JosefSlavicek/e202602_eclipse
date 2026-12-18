@@ -54,6 +54,11 @@ def _parse_args():
                     default=int(os.environ.get("ECLIPSE_V9_EXPOSURE_GROUP_SUBSAMPLE", "1")),
                     help="Keep ~1/N of the exposure groups (1=all, 2=half, ...); shortest and "
                          "longest are always kept. For faster iteration, not a free speedup.")
+    ap.add_argument("--calib-mode", default="malik", choices=list(ca.CALIB_MODES),
+                    help="Radiometric calibration: malik (Debevec-Malik + clamped shutter "
+                         "corrections), linear (reported shutter times, linear sensor), "
+                         "torch (trainable times + near-linear response curve). Its pickle "
+                         "is v9-calib-<mode>.pkl; stage-3 outputs go to <workdir>/calib_<mode>/.")
     ap.add_argument("--start-stage", type=int, default=0, choices=[0, 1, 2, 3, 4],
                     help="Resume from an earlier run's saved files: 3 skips straight to "
                          "calibration, 4 to stage 3.")
@@ -77,7 +82,9 @@ if __name__ == "__main__":
     PK_STAGE0 = WORKDIR / "v9-stage0.pkl"
     PK_STAGE1 = WORKDIR / "v9-stage1.pkl"
     PK_STAGE2 = WORKDIR / "v9-stage2.pkl"
-    PK_CALIB = WORKDIR / "v9-calib.pkl"
+    PK_CALIB = WORKDIR / f"v9-calib-{args.calib_mode}.pkl"
+    PK_CALIB_SAMPLES = WORKDIR / "v9-calib-samples.pkl"   # shared by all calibration modes
+    STAGE3_DIR = WORKDIR / f"calib_{args.calib_mode}"
     PK_DARK = WORKDIR / "v9-dark.pkl"
     PK_FLAT = WORKDIR / "v9-flat.pkl"
     RAWPREP_DIR = WORKDIR / "rawprep"      # per-frame overburn mask + weight, straight off the raw
@@ -86,6 +93,7 @@ if __name__ == "__main__":
     source = make_source(nef_dir=args.nef_dir)
     print(f"Input mode: {source.kind}")
     print(f"Workdir:    {WORKDIR}")
+    print(f"Calib mode: {args.calib_mode} -> {PK_CALIB.name}, stage-3 outputs in {STAGE3_DIR}")
 
     # --- Raw prep ---
     # We decode every raw frame once. From that raw decode we measure which pixels are
@@ -177,7 +185,7 @@ if __name__ == "__main__":
     # From here on, the actual brightness comes from this calibration, not from the
     # cross-exposure registration.
     if args.start_stage <= 3:
-        print("\n=== Calibration: recover the camera's response curve + shutter corrections ===")
+        print(f"\n=== Calibration ({args.calib_mode}): response curve + shutter corrections ===")
 
         exposure_groups, _reg, opt_results = s2.load(PK_STAGE1)
         attach_source(exposure_groups, source)
@@ -192,7 +200,10 @@ if __name__ == "__main__":
         calib_result = ca.run(
             exposure_groups, opt_results, exposure_times_sorted, direct_chains,
             exposure_times_sorted[0], device,
-            n_exposure_refine=ca.N_EXPOSURE_REFINE, out_pkl=PK_CALIB,
+            mode=args.calib_mode, n_exposure_refine=ca.N_EXPOSURE_REFINE, out_pkl=PK_CALIB,
+            samples_pkl=PK_CALIB_SAMPLES,
+            # samples depend only on stages 0-2: reuse them unless those were just rerun
+            reuse_samples=args.start_stage >= 3,
         )
         print(f"Calibration done → {PK_CALIB}")
 
@@ -200,7 +211,7 @@ if __name__ == "__main__":
     # --- Stage 3 ---
     print("\n=== Stage 3: reference merge, radial tone, FFT sharpen, RGB ===")
 
-    ctx = Stage3Context(workdir=WORKDIR)
+    ctx = Stage3Context(workdir=WORKDIR, out_dir=STAGE3_DIR)
     load_inputs(ctx)
     attach_source(ctx.exposure_groups, source)
     print("Merge: per-frame physical brightness, weighted by measurement confidence")

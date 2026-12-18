@@ -94,6 +94,11 @@ class Stage3Context:
     display: Optional[np.ndarray] = None                       # radially tone-mapped grayscale image in [0,1]; set by radial_normalize_display
     sharpened_fft_diff: Optional[np.ndarray] = None            # display + FFT-smoothed unsharp signal, moon zeroed; set by fft_unsharp_and_save
     display_rgb: Optional[np.ndarray] = None                   # RGB image with vignette, ready for export; set by rgb_vignette_and_radial_pickle
+    out_dir: Optional[Path] = None                             # where stage-3 outputs go; defaults to workdir (inputs are always read from workdir)
+
+    def __post_init__(self):
+        self.out_dir = Path(self.workdir) if self.out_dir is None else Path(self.out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
 
 
 def _dist_to_corners(ci, cj, H, W):
@@ -526,7 +531,7 @@ def composite_for_display(composite, gamma: float = None, no_data=None):
 def crop_and_save_composite(ctx: Stage3Context) -> None:
     """Crop to mutual coverage; save float composite + preview; set crop geometry and initial moon (pre-find_moon)."""
     assert ctx.composite is not None and ctx.valid_all is not None and ctx.moon_ref is not None
-    out_dir = ctx.workdir
+    out_dir = ctx.out_dir
     composite = ctx.composite
     valid_all = ctx.valid_all
     mi, mj, moon_r0 = ctx.moon_ref
@@ -849,9 +854,9 @@ def radial_normalize_display(ctx: Stage3Context) -> None:
     plt.tight_layout()
     plt.close(fig)
     Image.fromarray((ctx.display * 255).clip(0, 255).astype(np.uint8)).save(
-        ctx.workdir / "v9-stage3_radial_normalize.png"
+        ctx.out_dir / "v9-stage3_radial_normalize.png"
     )
-    print(f"Saved {ctx.workdir / 'v9-stage3_radial_normalize.png'}")
+    print(f"Saved {ctx.out_dir / 'v9-stage3_radial_normalize.png'}")
 
 
 def fft_unsharp_and_save(ctx: Stage3Context) -> None:
@@ -888,7 +893,7 @@ def fft_unsharp_and_save(ctx: Stage3Context) -> None:
     sharpened[ctx.moon_mask] = 0.0
     ctx.sharpened_fft_diff = sharpened
 
-    out_png = ctx.workdir / "v9-stage3_radial_normalize_sharpen_fft_smoothed_diff.png"
+    out_png = ctx.out_dir / "v9-stage3_radial_normalize_sharpen_fft_smoothed_diff.png"
     Image.fromarray((sharpened * 255).clip(0, 255).astype(np.uint8)).save(out_png)
     vlim_ds = float(np.percentile(np.abs(combined_diff), 99.0))
     vlim_ds = max(vlim_ds, 1e-9)
@@ -939,7 +944,7 @@ def rgb_vignette_and_radial_pickle(ctx: Stage3Context) -> None:
     plt.tight_layout()
     plt.close(fig)
 
-    out_png = ctx.workdir / "v9-stage3_rgb_rescaled.png"
+    out_png = ctx.out_dir / "v9-stage3_rgb_rescaled.png"
     Image.fromarray((display_rgb * 255).round().clip(0, 255).astype(np.uint8)).save(out_png)
     print(f"Saved {out_png}")
 
@@ -950,7 +955,8 @@ def load_calibration(ctx: Stage3Context, source=None, path: Path = None):
 
     path = (ctx.workdir / "v9-calib.pkl") if path is None else Path(path)
     ctx.calib = CA.load(path)
-    print(f"Loaded calibration {path}: {len(ctx.calib.exposures)} exposures, "
+    print(f"Loaded calibration {path} (mode {getattr(ctx.calib, 'mode', 'malik')}): "
+          f"{len(ctx.calib.exposures)} exposures, "
           f"corrections {ctx.calib.corrections.min():.4f}..{ctx.calib.corrections.max():.4f}")
     if source is not None:
         source.set_calibration(ctx.calib)

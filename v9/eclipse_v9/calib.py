@@ -34,6 +34,15 @@ from scipy.sparse.linalg import lsqr
 from eclipse_v9.utils import compute_weighted_average, moon_median
 from eclipse_v9.warp import build_direct_chains, sample_at_ref_points, warp_to_ref
 
+# --- calibration modes ------------------------------------------------------------------
+#   malik  : Debevec-Malik response fit + per-exposure shutter corrections (clamped to
+#            +-2%). For raw input only the corrections are applied; the curve is diagnostic.
+#   linear : trust the reported shutter times, linear sensor -- no corrections at all.
+#   torch  : forward model Z = f(E*t) with trainable E, t and a near-identity monotone
+#            curve f, fitted by robust Levenberg-Marquardt (calib_torch.py). Both the
+#            shutter corrections and the curve (inverted) are applied.
+CALIB_MODES = ("malik", "linear", "torch")
+
 # --- constants; §3.4 step 1d of PHOTOMETRY_SPEC.md ------------------------------------
 FIT_VALUE_LO = 0.10          # measured, not chosen: below ~0.10 an 8-bit JPEG carries no
 FIT_VALUE_HI = 0.98          # usable brightness information (see the module docstring's spec)
@@ -43,6 +52,7 @@ SMOOTHNESS_FLOOR = 0.05      # the `+0.05` in s(z): lets the prior govern the un
 GAUGE_WEIGHT = 1e4
 N_RADIAL_BINS = 48
 SAMPLES_PER_BIN = 220
+TORCH_SAMPLES_PER_BIN = 2400  # mode "torch": ~11x more sample pixels (its solver scales)
 MIN_EXPOSURES_PER_SAMPLE = 2
 N_EXPOSURE_REFINE = 6
 MAX_LN_CORRECTION = math.log(1.02)
@@ -101,6 +111,14 @@ class CalibResult:
     refine_history: list = field(default_factory=list)   # per-round max |step| on ln c
     sample_ij: np.ndarray | None = None                  # (M, 2) reference-grid coords, for plots
     notes: dict = field(default_factory=dict)
+    # Which calibration produced this (see CALIB_MODES). Defaults keep pickles written
+    # before the field existed loading as what they were: "malik".
+    mode: str = "malik"
+    # Linearization LUT, only for modes that fit a response curve meant to be APPLIED to
+    # the raw stored values ("torch"): stored value lin_z -> linear value lin_x, both
+    # ascending. None = stored values are already linear (malik, linear).
+    lin_z: np.ndarray | None = None
+    lin_x: np.ndarray | None = None
 
     @property
     def corrections(self) -> np.ndarray:
@@ -576,6 +594,92 @@ def load(path: Path) -> CalibResult:
         return pickle.load(fd)
 
 
+def _n_frames(exposure_groups, exposures):
+    return np.array([len(exposure_groups[float(t)]) for t in exposures], dtype=np.int64)
+
+
+def gather_samples_cached(exposure_groups, opt_results, exposure_times_sorted,
+                          direct_chains, t_ref, device, cache_pkl: Path | None = None,
+                          reuse: bool = True, samples_per_bin: int = SAMPLES_PER_BIN):
+    """gather_samples, cached on disk: the samples depend only on stages 0-2, so every
+    calibration mode run on the same stage-2 output can share one gather. The sample
+    count is part of the file name (modes may use different counts)."""
+    if cache_pkl is not None and samples_per_bin != SAMPLES_PER_BIN:
+        cache_pkl = Path(cache_pkl)
+        cache_pkl = cache_pkl.with_name(f"{cache_pkl.stem}-{samples_per_bin}{cache_pkl.suffix}")
+    if cache_pkl is not None and reuse and Path(cache_pkl).is_file():
+        with open(cache_pkl, "rb") as fd:
+            cached = pickle.load(fd)
+        if list(cached["exposure_times_sorted"]) == list(exposure_times_sorted) \
+                and float(cached["t_ref"]) == float(t_ref):
+            print(f"calib: reusing cached samples {cache_pkl}")
+            return cached["V"], cached["valid"], cached["exposures"], cached["sample_ij"]
+        print(f"calib: cached samples {cache_pkl} are for different exposures; regathering")
+    V, valid, exposures, sample_ij = gather_samples(
+        exposure_groups, opt_results, exposure_times_sorted, direct_chains, t_ref, device,
+        samples_per_bin=samples_per_bin,
+    )
+    if cache_pkl is not None:
+        with open(cache_pkl, "wb") as fd:
+            pickle.dump({"V": V, "valid": valid, "exposures": exposures,
+                         "sample_ij": sample_ij,
+                         "exposure_times_sorted": list(exposure_times_sorted),
+                         "t_ref": float(t_ref)}, fd)
+        print(f"Saved {cache_pkl} (calibration samples).")
+    return V, valid, exposures, sample_ij
+
+
+def calibrate_torch(V, valid, exposures, n_frames, *, sample_ij=None) -> CalibResult:
+    """Mode "torch": see calib_torch.py. Packs its result into a CalibResult."""
+    from eclipse_v9 import calib_torch as CT
+    from eclipse_v9.inputs import GAIN_E_PER_UNIT, READ_SIGMA
+
+    res = CT.fit(V, valid, exposures, n_frames, gain=GAIN_E_PER_UNIT, read_sigma=READ_SIGMA)
+    lin_z, lin_x = res["lut_z"], res["lut_x"]
+    knots = np.linspace(0.0, 1.0, N_KNOTS)
+    # g = ln f^-1 at the knots: the same meaning as malik's g (ln of linear value)
+    g = np.log(np.clip(np.interp(knots, lin_z, lin_x), 1e-12, None))
+    result = CalibResult(
+        knots=knots, g=g, exposures=np.asarray(exposures, dtype=np.float64),
+        ln_c=res["d"], lnE=res["lnE"], V=np.asarray(V, dtype=np.float64),
+        valid=np.asarray(valid, dtype=bool), used=res["used"], col=res["col"],
+        resid=res["resid"], istop=0, fit_lo=float(CT.SIGNAL_Z), fit_hi=float(CT.Z_HI),
+        n_exposure_refine=0, refine_history=list(res["history"]),
+        sample_ij=None if sample_ij is None else np.asarray(sample_ij),
+        mode="torch", lin_z=lin_z, lin_x=lin_x,
+    )
+    result.notes.update({
+        "torch_a": res["a"], "torch_b": res["b"], "torch_kappa": res["kappa"],
+        "torch_curve_x": res["curve_x"], "torch_curve_f": res["curve_f"],
+        "torch_sigma": res["sigma"], "n_frames": np.asarray(n_frames),
+        "loss_data": res["loss_data"], "loss_prior": res["loss_prior"],
+        "band_report": CT.band_report(V, res["resid"], res["used"]),
+    })
+    return result
+
+
+def print_report_torch(result: CalibResult) -> None:
+    from eclipse_v9 import calib_torch as CT
+    n = result.notes
+    print(f"calib[torch]: {len(result.exposures)} exposures, {result.V.shape[1]} samples, "
+          f"{int(result.used.sum())} observations used, {result.lnE.size} pixels retained")
+    print(f"calib[torch]: loss data {n['loss_data']:.2f}, prior {n['loss_prior']:.2f}; "
+          f"black offset b = {n['torch_b']:+.3e}")
+    print("calib[torch]: noise scale per stored-value band (x shot/read model): " + ", ".join(
+        f"[{CT.NOISE_BAND_EDGES[i]:.3g},{CT.NOISE_BAND_EDGES[i + 1]:.3g}) {k:.2f}"
+        for i, k in enumerate(n["torch_kappa"])))
+    print("calib[torch]: normalized residual per band (rms should be ~1, mean ~0):")
+    for lo, hi, cnt, rms, mean in n["band_report"]:
+        print(f"        Z in [{lo:+.3f}, {hi:.3f}): n={cnt:7d}  rms {rms:.3f}  mean {mean:+.3f}")
+    print("calib[torch]: response f(x)/x (1 = linear; pinned to 1 at x = "
+          f"{CT.X_ANCHOR}, linear below x = {math.exp(CT.Y_LO):g}):")
+    print("        " + "  ".join(f"{x:g}:{f / x:.4f}" for x, f in
+                                 zip(n["torch_curve_x"], n["torch_curve_f"])))
+    print("calib[torch]: per-exposure shutter corrections (reported time x c_k):")
+    for t, c, nf in zip(result.exposures, result.corrections, n["n_frames"]):
+        print(f"        t = {t:<12.6f} ({nf} frames)  c = {c:.4f}  ({100 * (c - 1):+.2f}%)")
+
+
 def run(
     exposure_groups,
     opt_results,
@@ -584,17 +688,34 @@ def run(
     t_ref,
     device,
     *,
+    mode: str = "malik",
     n_exposure_refine: int = N_EXPOSURE_REFINE,
     out_pkl: Path | None = None,
+    samples_pkl: Path | None = None,
+    reuse_samples: bool = True,
 ) -> CalibResult:
-    """Gather samples on the GPU, fit, report, optionally save."""
-    V, valid, exposures, sample_ij = gather_samples(
-        exposure_groups, opt_results, exposure_times_sorted, direct_chains, t_ref, device
+    """Gather samples on the GPU (or reuse the cache), fit in the requested mode, report,
+    optionally save."""
+    assert mode in CALIB_MODES, (mode, CALIB_MODES)
+    V, valid, exposures, sample_ij = gather_samples_cached(
+        exposure_groups, opt_results, exposure_times_sorted, direct_chains, t_ref, device,
+        cache_pkl=samples_pkl, reuse=reuse_samples,
+        samples_per_bin=TORCH_SAMPLES_PER_BIN if mode == "torch" else SAMPLES_PER_BIN,
     )
-    result = calibrate(
-        V, valid, exposures, n_exposure_refine=n_exposure_refine, sample_ij=sample_ij
-    )
-    print_report(result)
+    if mode == "torch":
+        result = calibrate_torch(V, valid, exposures, _n_frames(exposure_groups, exposures),
+                                 sample_ij=sample_ij)
+        print_report_torch(result)
+    else:
+        # "linear" = the same solve with zero refinement rounds: corrections stay exactly 1,
+        # and for raw input the fitted curve is never applied -- so radiance = Z / t_reported.
+        result = calibrate(
+            V, valid, exposures,
+            n_exposure_refine=n_exposure_refine if mode == "malik" else 0,
+            sample_ij=sample_ij,
+        )
+        result.mode = mode
+        print_report(result)
     if out_pkl is not None:
         save(result, out_pkl)
     return result
