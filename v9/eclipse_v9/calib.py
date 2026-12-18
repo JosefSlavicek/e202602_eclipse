@@ -688,7 +688,7 @@ def run(
     t_ref,
     device,
     *,
-    mode: str = "malik",
+    mode: str = "torch",
     n_exposure_refine: int = N_EXPOSURE_REFINE,
     out_pkl: Path | None = None,
     samples_pkl: Path | None = None,

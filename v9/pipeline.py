@@ -54,10 +54,10 @@ def _parse_args():
                     default=int(os.environ.get("ECLIPSE_V9_EXPOSURE_GROUP_SUBSAMPLE", "1")),
                     help="Keep ~1/N of the exposure groups (1=all, 2=half, ...); shortest and "
                          "longest are always kept. For faster iteration, not a free speedup.")
-    ap.add_argument("--calib-mode", default="malik", choices=list(ca.CALIB_MODES),
+    ap.add_argument("--calib-mode", default="torch", choices=list(ca.CALIB_MODES),
                     help="Radiometric calibration: malik (Debevec-Malik + clamped shutter "
                          "corrections), linear (reported shutter times, linear sensor), "
-                         "torch (trainable times + near-linear response curve). Its pickle "
+                         "torch (default; trainable times + near-linear response curve). Its pickle "
                          "is v9-calib-<mode>.pkl; stage-3 outputs go to <workdir>/calib_<mode>/.")
     ap.add_argument("--start-stage", type=int, default=0, choices=[0, 1, 2, 3, 4],
                     help="Resume from an earlier run's saved files: 3 skips straight to "
