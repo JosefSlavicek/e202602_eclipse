@@ -23,6 +23,7 @@ import eclipse_v9.stage0  # noqa: F401
 from eclipse_v9.stage0 import find_moon
 from eclipse_v9.coords import cartesian_to_polar, polar_to_cartesian
 from eclipse_v9.merge import NO_DATA
+from eclipse_v9.radial_v2 import radial_normalize_v2
 from eclipse_v9.utils import moon_median
 
 # --- Parameters for the sliding-window FFT sharpen (visible from notebooks) ---
@@ -50,6 +51,7 @@ MOON_GROW_MAX_PX = 16.0
 # but that reasoning is wrong and gives ~1.63, which ruins the image: v2's own exposure
 # scaling already made its composite nearly proportional to brightness, so there's
 # nothing left here to correct for.
+RADIAL_MODES = ("v2", "legacy")   # display normalization in radial_normalize_display
 DISPLAY_GAMMA = 1.0
 DISPLAY_NORM_PERCENTILE = 99.9
 
@@ -95,6 +97,7 @@ class Stage3Context:
     sharpened_fft_diff: Optional[np.ndarray] = None            # display + FFT-smoothed unsharp signal, moon zeroed; set by fft_unsharp_and_save
     display_rgb: Optional[np.ndarray] = None                   # RGB image with vignette, ready for export; set by rgb_vignette_and_radial_pickle
     out_dir: Optional[Path] = None                             # where stage-3 outputs go; defaults to workdir (inputs are always read from workdir)
+    radial_mode: str = "v2"                                    # display normalization: "v2" (radial_v2.py, default) or "legacy" (ring + arc mean tone map, p3 stretch); see RADIAL_MODES
 
     def __post_init__(self):
         self.out_dir = Path(self.workdir) if self.out_dir is None else Path(self.out_dir)
@@ -797,13 +800,19 @@ def _percentile_stretch(display_t, valid, center, radius_min, radius_max, n_r, n
 
 
 def radial_normalize_display(ctx: Stage3Context) -> None:
-    """Refine and grow the moon; polar radial tone + p3 stretch -> ctx.display (grayscale [0,1], moon blanked).
+    """Refine and grow the moon; radial normalization -> ctx.display (grayscale [0,1], moon blanked).
+
+    ctx.radial_mode selects the normalization:
+      "v2" (default): radial_v2.radial_normalize_v2 -- glow subtraction, exact per-ring log
+          normalization, coarse angular contrast compression, ratio-like display curve.
+      "legacy": polar ring + ±27° arc mean tone map (mean/2→0.4, 2×mean→1), then p3 stretch.
 
     The growth (`_grow_moon_over_no_data`) doesn't affect the normalization itself -- it's
     only used here to build `ctx.moon_mask`. It matters to the sharpener, which is why the
     disk gets blanked in `ctx.display` on the way out.
     """
     assert ctx.composite_crop is not None
+    assert ctx.radial_mode in RADIAL_MODES, (ctx.radial_mode, RADIAL_MODES)
     device = ctx.device
     composite_crop = ctx.composite_crop
     H_crop, W_crop = ctx.H_crop, ctx.W_crop
@@ -828,20 +837,29 @@ def radial_normalize_display(ctx: Stage3Context) -> None:
             f"grown moon disk r={moon_r:.4f}"
         )
 
-    img = torch.from_numpy(composite_crop).to(device=device, dtype=torch.float32)
-    center = (float(mi_crop), float(mj_crop))
-    radius_min = 0.0
-    radius_max = _dist_to_corners(mi_crop, mj_crop, H_crop, W_crop)
-    n_r = max(int(math.ceil(2 * (radius_max - radius_min))) + 1, 2)
-    n_theta = max(int(math.ceil(4 * math.pi * radius_max)) + 1, 2)
+    if ctx.radial_mode == "v2":
+        del img_rgb
+        ctx.display = radial_normalize_v2(
+            composite_crop, ctx.no_data_crop, float(mi_crop), float(mj_crop), float(moon_r), device=device
+        )
+        torch.cuda.empty_cache()
+        title = "Radial normalize v2: glow subtraction, per-ring log, coarse angular compression"
+    else:
+        img = torch.from_numpy(composite_crop).to(device=device, dtype=torch.float32)
+        center = (float(mi_crop), float(mj_crop))
+        radius_min = 0.0
+        radius_max = _dist_to_corners(mi_crop, mj_crop, H_crop, W_crop)
+        n_r = max(int(math.ceil(2 * (radius_max - radius_min))) + 1, 2)
+        n_theta = max(int(math.ceil(4 * math.pi * radius_max)) + 1, 2)
 
-    polar_img, valid_for_mean, valid = _polar_transform_and_extrapolate(img, center, radius_min, radius_max, n_r, n_theta)
-    display_t = _radial_tone_map(img, polar_img, valid_for_mean, center, radius_min, radius_max, n_r, n_theta)
-    del polar_img, valid_for_mean
-    torch.cuda.empty_cache()
-    display_t = _percentile_stretch(display_t, valid, center, radius_min, radius_max, n_r, n_theta)
+        polar_img, valid_for_mean, valid = _polar_transform_and_extrapolate(img, center, radius_min, radius_max, n_r, n_theta)
+        display_t = _radial_tone_map(img, polar_img, valid_for_mean, center, radius_min, radius_max, n_r, n_theta)
+        del polar_img, valid_for_mean
+        torch.cuda.empty_cache()
+        display_t = _percentile_stretch(display_t, valid, center, radius_min, radius_max, n_r, n_theta)
+        ctx.display = display_t.cpu().numpy()
+        title = "Radial normalize (polar, torch): mean/2→0.4, 2×mean→1; then (p3,1)→(0,1)"
 
-    ctx.display = display_t.cpu().numpy()
     # Blank the grown disk in the one array the sharpener reads, so the black region it sees is
     # exactly the circle its limb protection models — the same predicate, quantization included.
     # `composite_crop` is deliberately not touched: nothing reads it after this function, and
@@ -850,7 +868,7 @@ def radial_normalize_display(ctx: Stage3Context) -> None:
     ctx.display[ctx.moon_mask] = 0.0
     fig, ax = plt.subplots(1, 1, figsize=(10, 10))
     ax.imshow(ctx.display, cmap="gray", vmin=0, vmax=1)
-    ax.set_title("Radial normalize (polar, torch): mean/2→0.4, 2×mean→1; then (p3,1)→(0,1)")
+    ax.set_title(title)
     plt.tight_layout()
     plt.close(fig)
     Image.fromarray((ctx.display * 255).clip(0, 255).astype(np.uint8)).save(

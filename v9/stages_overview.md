@@ -86,10 +86,18 @@ alignment — there is no re-registration after calibration.
   weight maps (`v9-stage3_weights.npy`) and variance.
 - **Crop** to mutual coverage, save composite + variance + preview PNG.
 - **Display normalization** (`radial_normalize_display`): refit + grow moon circle to
-  cover the blanked region (capped at 16 px growth, else fail), polar transform +
-  inner-rows extrapolation, sliding-window polar mean tone map (0.5×mean→0.4,
-  2×mean→1.0, two window sizes), then p3-percentile stretch ([p3, 1] → [0, 1]) in polar
-  space → `ctx.display`, moon blanked.
+  cover the blanked region (capped at 16 px growth, else fail), then (`--radial-mode`):
+  - `v2` (default, `radial_v2.py`): subtract a smooth sky/scattered-light glow model
+    (ring floor × angular factor, ramped in from 1.2 R to 4 R); divide each 0.5-px ring of
+    ln(I − glow) by its exact ring mean (as legacy, so no concentric bands); compress only
+    the coarse (4°) angular contrast at hole/streamer boundaries with a sign-preserving
+    ring integral (no "triangle", fine rays/plumes/loops keep full contrast); ratio-like
+    display curve whose black point rises where the ring is background → `ctx.display`.
+  - `legacy`: polar transform + inner-rows extrapolation, sliding-window polar mean tone
+    map (0.5×mean→0.4, 2×mean→1.0, two window sizes), then p3-percentile stretch
+    ([p3, 1] → [0, 1]) in polar space → `ctx.display`.
+
+  Moon blanked in both.
 - **Sharpen** (`fft_unsharp_and_save`): sliding 256px-patch FFT-smoothed unsharp mask
   at three σ (1/2/4) with weights (12 / 6.93 / 4.0), with inward-median polar-median
   filter, energy-protected limb coefficients (black disk in the mask removes step

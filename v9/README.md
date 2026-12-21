@@ -90,6 +90,7 @@ python v9/pipeline.py --nef-dir /path/to/raws            # lights/darks/flats li
 python v9/pipeline.py --workdir /path/to/run              # default /home/slavik/tmp/eclipse_v9_run
 python v9/pipeline.py --exposure-group-subsample 2        # ~half the exposure groups, faster iteration
 python v9/pipeline.py --start-stage 3                     # resume from stage 1/2 pickles (calibration)
+python v9/pipeline.py --start-stage 4 --radial-mode legacy # stage 3 with the old display normalization
 ```
 
 Everything else (merge mode, dark/flat model on/off, registration refinement, RNG seed) is
