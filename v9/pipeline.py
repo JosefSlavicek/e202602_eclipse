@@ -30,7 +30,7 @@ from eclipse_v9 import stage0 as s0
 from eclipse_v9 import stage1 as s1
 from eclipse_v9 import stage2 as s2
 from eclipse_v9.inputs import make_source, attach_source
-from eclipse_v9.merge import merge_to_composite
+from eclipse_v9.merge import MERGE_MODES, merge_to_composite
 from eclipse_v9.stage3 import (
     RADIAL_MODES,
     Stage3Context,
@@ -64,6 +64,11 @@ def _parse_args():
                     help="Display normalization in stage 3: v2 (default; glow subtraction, exact "
                          "per-ring log normalization, coarse angular contrast compression) or "
                          "legacy (ring + ±27° arc mean tone map, p3 stretch).")
+    ap.add_argument("--merge-mode", default="per_frame", choices=list(MERGE_MODES),
+                    help="Pixels near the moon: per_frame (default; every frame is used wherever its "
+                         "own moon is not in the way, with refined per-frame alignment; shows "
+                         "~20 px more of the inner corona) or common (blank the union of all moon "
+                         "disks).")
     ap.add_argument("--start-stage", type=int, default=0, choices=[0, 1, 2, 3, 4],
                     help="Resume from an earlier run's saved files: 3 skips straight to "
                          "calibration, 4 to stage 3.")
@@ -216,8 +221,9 @@ if __name__ == "__main__":
     # --- Stage 3 ---
     print("\n=== Stage 3: reference merge, radial tone, FFT sharpen, RGB ===")
 
-    ctx = Stage3Context(workdir=WORKDIR, out_dir=STAGE3_DIR, radial_mode=args.radial_mode)
-    print(f"Radial mode: {args.radial_mode}")
+    ctx = Stage3Context(workdir=WORKDIR, out_dir=STAGE3_DIR, radial_mode=args.radial_mode,
+                         merge_mode=args.merge_mode)
+    print(f"Radial mode: {args.radial_mode}, merge mode: {args.merge_mode}")
     load_inputs(ctx)
     attach_source(ctx.exposure_groups, source)
     print("Merge: per-frame physical brightness, weighted by measurement confidence")

@@ -84,6 +84,13 @@ alignment — there is no re-registration after calibration.
   weights (window × integration time), moon-blanks the union of all per-frame disks,
   writes `NO_DATA` sentinel for pixels no exposure could measure; saves per-exposure
   weight maps (`v9-stage3_weights.npy`) and variance.
+  Near the moon (`--merge-mode`):
+  - `per_frame` (default): the moon crosses ~20 px of corona during totality, so each frame is
+    used wherever its *own* moon is not in the way. `align.py` first measures, per frame, the
+    residual misalignment (from corona structure, moon masked), the moon track (limb re-fit +
+    straight line in time), the brightness drift, and the darkening of the first px next to
+    the limb. `NO_DATA` is then only what is hidden in all frames (not exactly a circle).
+  - `common`: blank the union of all moon disks (the original behaviour).
 - **Crop** to mutual coverage, save composite + variance + preview PNG.
 - **Display normalization** (`radial_normalize_display`): refit + grow moon circle to
   cover the blanked region (capped at 16 px growth, else fail), then (`--radial-mode`):
@@ -95,7 +102,8 @@ alignment — there is no re-registration after calibration.
     display curve whose black point rises where the ring is background;
     finally the dark floor (1 % ring quantile) is remapped to decay monotonically with r,
     removing the 1.3–2.5 R bump left by the compression (median and brighter unchanged)
-    → `ctx.display`.
+    → `ctx.display`. Prominences and chromosphere are detected and kept as a separate layer
+    (`ctx.display_prom`, brightness compressed); the corona is continued smoothly behind them.
   - `legacy`: polar transform + inner-rows extrapolation, sliding-window polar mean tone
     map (0.5×mean→0.4, 2×mean→1.0, two window sizes), then p3-percentile stretch
     ([p3, 1] → [0, 1]) in polar space → `ctx.display`.
@@ -104,7 +112,7 @@ alignment — there is no re-registration after calibration.
 - **Sharpen** (`fft_unsharp_and_save`): sliding 256px-patch FFT-smoothed unsharp mask
   at three σ (1/2/4) with weights (12 / 6.93 / 4.0), with inward-median polar-median
   filter — the "sharpens streamers" step from the README. The moon is first filled with a
-  smooth continuation of the corona (`moon_fill.py`: biharmonic, matches limb value and
+  smooth continuation of the corona, also behind prominences (`moon_fill.py`: biharmonic, matches limb value and
   slope at every angle) and blanked again afterwards, so there is no limb step to sharpen.
   `Stage3Context.limb_mode="legacy"` keeps the black moon with energy-protected limb
   coefficients (leaves a bright 1-px ring).

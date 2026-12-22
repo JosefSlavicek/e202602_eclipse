@@ -58,8 +58,10 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import binary_dilation, distance_transform_edt, gaussian_filter1d, label
 from scipy.signal import savgol_filter
+
+from eclipse_v9.moon_fill import fill_moon_biharmonic
 
 
 @dataclass
@@ -84,6 +86,12 @@ class RadialV2Params:
     floor_decay: bool = True               # step 5: make the dark floor of the rings decay with r
     floor_q: float = 0.01                  # ring quantile that defines the dark floor
     floor_decay_sigma: float = 0.02        # smoothing of the floor / median profiles (ln r units)
+    prom_px: float = 50.0                  # prominences are looked for this far from the disk
+    prom_wide: tuple = (30.0, 0.4, 0.8)    # big ones: ln excess over the +-30 deg running median
+    prom_narrow: tuple = (3.0, 0.10, 0.2)  # small ones: same with +-3 deg; (half width, edge, peak)
+    prom_grow_px: int = 4                  # margin around them
+    prom_knee: float = 0.20                # their ln excess over the corona is kept up to here...
+    prom_range: float = 0.40               # ...and compressed into this much above it
     floor_knee: float = 0.3                # softness of the remap where it joins identity (median)
 
 
@@ -187,7 +195,7 @@ def ring_profile_exact(V, valid, ci, cj, moon_r, r_x, stat="median", sigma_px=0.
     # rows closer to the limb would mix in masked pixels: continue the profile linearly inwards
     near = rc < rc[0] + 10
     slope = np.polyfit(rc[near], prof[near], 1)[0]
-    f = lambda rr: np.interp(rr, rc, prof) + slope * np.minimum(np.maximum(rr, moon_r - 4) - rc[0], 0)
+    f = lambda rr: np.interp(rr, rc, prof) + slope * np.minimum(np.maximum(rr, moon_r - 20) - rc[0], 0)
     return extend_logr(f, r_x)
 
 
@@ -240,21 +248,90 @@ def angular_glow_factor(I, Rpx, TH, valid, moon_r, n_sect=36, kmax=2, r_lo=3.0, 
     return A
 
 
-def fill_moon(x, Rpx, TH, moon_r, band=(0.0, 6.0), n_th=1440):
-    """Inside the disk (r <= moon_r): copy the angular profile of a thin ring just outside.
-    Every pixel outside the disk is real data and is kept (prominences reach the last pixel)."""
-    s = ((TH + np.pi) / (2 * np.pi) * n_th).long().clamp(max=n_th - 1)
-    ring = (Rpx > moon_r + band[0]) & (Rpx < moon_r + band[1])
-    # weighted bincount on CUDA is not deterministic (the pipeline runs with
-    # torch.use_deterministic_algorithms); the ring is small, so sum it on the CPU
-    si, xi = s[ring].cpu().numpy(), x[ring].double().cpu().numpy()
-    prof = np.bincount(si, weights=xi, minlength=n_th) / np.maximum(np.bincount(si, minlength=n_th), 1)
-    prof = torch.from_numpy(prof.astype(np.float32)).to(x.device)
-    prof = (torch.roll(prof, 1) + 2 * prof + torch.roll(prof, -1)) / 4
-    inside = Rpx <= moon_r
-    x = x.clone()
-    x[inside] = prof[s[inside]]
-    return x
+def running_median_excess(lnE, hole, ci, cj, moon_r, Rpx, TH, half_deg, r_out, n_th=1440):
+    """ln brightness minus its running median over +-half_deg along each ring, up to r_out."""
+    r_lo = float(Rpx[~hole].min()) - 1.0
+    P, r = _polar_sample(lnE, ci, cj, r_lo, r_out + 2, 1.0)
+    V, _ = _polar_sample((~hole).float(), ci, cj, r_lo, r_out + 2, 1.0)
+    k = max(P.shape[1] // n_th, 1)                    # average k columns -> ~n_th angles
+    n = P.shape[1] // k * k
+    V = (V[:, :n] > 0.999).float()
+    num = (P[:, :n] * V).reshape(len(r), -1, k).sum(2)
+    den = V.reshape(len(r), -1, k).sum(2)
+    A = torch.where(den > 0, num / den.clamp(min=1), torch.full_like(num, float("nan")))
+    h = int(round(half_deg / 360 * A.shape[1]))
+    W = torch.cat([A[:, -h:], A, A[:, :h]], 1).unfold(1, 2 * h + 1, 1)
+    cnt = torch.isfinite(W).sum(2)
+    srt = torch.nan_to_num(W, nan=float("inf")).sort(2).values
+    med = srt.gather(2, ((cnt - 1).clamp(min=0) // 2)[..., None])[..., 0]
+    med = torch.where(cnt > h // 2, med, torch.full_like(med, float("nan")))
+    # rows hidden over most of the window: continue inwards from the first good row
+    for q in range(len(r) - 2, -1, -1):
+        bad = ~torch.isfinite(med[q])
+        med[q][bad] = 2 * med[q + 1][bad] - med[min(q + 2, len(r) - 1)][bad]
+    # Inside moon_r the median may itself be chromosphere (bright along a long arc): there the
+    # corona is continued inwards from the 12 px outside.
+    out = (r >= moon_r) & (r <= moon_r + 12)
+    x = (r[out] - r[out].mean()).view(-1, 1)
+    slope = (x * med[out]).sum(0) / (x ** 2).sum()
+    line = med[out].mean(0) + (r - r[out].mean()).view(-1, 1) * slope
+    med = torch.where((r < moon_r).view(-1, 1), torch.minimum(med, line), med)
+    bg = _polar_to_cart(med, r, Rpx, TH)
+    return torch.where(hole | (Rpx > r_out), torch.zeros_like(lnE), lnE - bg)
+
+
+def find_prominences(lnE, hole, ci, cj, moon_r, Rpx, TH, p):
+    """Bool numpy mask: connected bright patches near the limb, big or small, with a margin."""
+    mask = np.zeros(lnE.shape, dtype=bool)
+    r_out = moon_r + p.prom_px
+    for half_deg, edge, peak in (p.prom_wide, p.prom_narrow):
+        e = running_median_excess(lnE, hole, ci, cj, moon_r, Rpx, TH, half_deg, r_out).cpu().numpy()
+        lab, n = label(e > edge)
+        if n:
+            top = maximum_filter_label(e, lab, n)
+            mask |= (top > peak)[lab] & (lab > 0)
+    yy, xx = np.mgrid[-p.prom_grow_px:p.prom_grow_px + 1, -p.prom_grow_px:p.prom_grow_px + 1]
+    return binary_dilation(mask, structure=yy ** 2 + xx ** 2 <= p.prom_grow_px ** 2)
+
+
+def maximum_filter_label(e, lab, n):
+    """Maximum of e in every label (index 0 = background, never selected)."""
+    top = np.full(n + 1, -np.inf)
+    np.maximum.at(top, lab.ravel(), e.ravel())
+    top[0] = -np.inf
+    return top
+
+
+def inpaint_smooth(img, mask, known):
+    """Replace img[mask] by the smoothest surface (least squared Laplacian) continuing the `known`
+    pixels around it. Pixels that are neither masked nor known (the disk) impose nothing."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+    ii, jj = np.nonzero(mask)
+    if len(ii) == 0:
+        return img
+    idx = np.full(img.shape, -1, dtype=np.int64)
+    idx[ii, jj] = np.arange(len(ii))
+    use = mask | known
+    rows, cols, vals, rhs, n = [], [], [], [], 0
+    # 1-D second differences along both axes: they stay valid next to the disk
+    near = binary_dilation(mask, iterations=1)
+    for di, dj in ((1, 0), (0, 1)):
+        ci, cj = np.nonzero(near & use & np.roll(use, (di, dj), (0, 1)) & np.roll(use, (-di, -dj), (0, 1)))
+        b = np.zeros(len(ci))
+        for oi, oj, w in ((0, 0, -2.0), (di, dj, 1.0), (-di, -dj, 1.0)):
+            k = idx[ci + oi, cj + oj]
+            u = k >= 0
+            rows.append(n + np.nonzero(u)[0]); cols.append(k[u]); vals.append(np.full(u.sum(), w))
+            b[~u] -= w * img[ci + oi, cj + oj][~u]
+        rhs.append(b)
+        n += len(ci)
+    A = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, len(ii))).tocsr()
+    N = (A.T @ A).tolil()
+    N.setdiag(N.diagonal() + 1e-9)
+    out = img.copy()
+    out[ii, jj] = spsolve(N.tocsc(), A.T @ np.concatenate(rhs))
+    return out
 
 
 # ----------------------------------------------------------------------------- angular compression
@@ -375,9 +452,12 @@ def decay_floor(d, Rpx, valid, moon_r, r_x, p, bin_w=2.0, r_end_R=4.5):
 # ----------------------------------------------------------------------------- main
 @torch.no_grad()
 def radial_normalize_v2(composite, no_data, ci, cj, moon_r, p: RadialV2Params = None, device="cuda",
-                        parts: dict | None = None):
+                        parts: dict | None = None, hole=None):
     """composite: (H, W) float32 display composite; no_data: bool mask or None.
-    Returns (H, W) float32 display in [0, 1], moon disk (r <= moon_r) blanked.
+    Returns (H, W) float32 display in [0, 1], moon disk blanked.
+    hole: bool mask of the pixels without data around the centre, inside r <= moon_r but not
+    necessarily a disk; default: the disk itself. Rings inside moon_r are partial: they use the
+    ring profile continued from outside.
     parts: optional dict, receives intermediate log images y0 (before) / y1 (after compression)."""
     p = p or RadialV2Params()
     I = torch.from_numpy(np.ascontiguousarray(composite, dtype=np.float32)).to(device)
@@ -386,6 +466,7 @@ def radial_normalize_v2(composite, no_data, ci, cj, moon_r, p: RadialV2Params = 
     jj = torch.arange(W, device=device, dtype=torch.float32).view(1, -1)
     Rpx = torch.sqrt((ii - ci) ** 2 + (jj - cj) ** 2)
     TH = torch.atan2(ii - ci, jj - cj)
+    hole = Rpx <= moon_r if hole is None else torch.from_numpy(hole).to(device)
     valid = Rpx > moon_r + 2
     if no_data is not None:
         valid &= ~torch.from_numpy(no_data).to(device)
@@ -420,9 +501,31 @@ def radial_normalize_v2(composite, no_data, ci, cj, moon_r, p: RadialV2Params = 
     fl = p.eps * M
     lnE = torch.log(fl * F.softplus((I - G) / fl).clamp(min=1e-3))
     del G, I
+    # Prominences are up to 10x brighter than the corona. Left in, they would raise the ring means
+    # and darken the rest of the ring, so steps 2-3 see the corona continued smoothly behind them.
+    r_join = moon_r + 2.5                         # from here outwards the ring profile is measured
+    disk = Rpx <= r_join
+    prom_np = find_prominences(lnE, hole, ci, cj, moon_r, Rpx, TH, p)
+    disk_np = disk.cpu().numpy()
+    lnE_all = lnE
+    m_ = max(int(moon_r + p.prom_px) + 12, 1)
+    box = np.s_[max(int(ci) - m_, 0):int(ci) + m_, max(int(cj) - m_, 0):int(cj) + m_]
+
+    def behind(v):
+        """v with prominences and the disk (partial rings included) filled from the corona around."""
+        a = v.cpu().numpy()
+        b = inpaint_smooth(a[box].astype(np.float64), prom_np[box] & ~disk_np[box],
+                           ~prom_np[box] & ~disk_np[box]).astype(np.float32)
+        b = fill_moon_biharmonic(b, disk_np[box], ci - box[0].start, cj - box[1].start)
+        a = a.copy()
+        a[box] = b
+        return torch.from_numpy(a).to(device)
+    lnE = behind(lnE)
     c = rprof(lnE)
     cmap = profile_to_map(c, Rpx)
-    y = fill_moon((lnE - cmap).clamp(-6, 6), Rpx, TH, moon_r)
+    y = (lnE - cmap).clamp(-6, 6)
+    y_all = (lnE_all - cmap).clamp(-6, 6)         # with prominences, partial rings, chromosphere
+    del lnE_all
     # signal fraction from smooth profiles: it scales the display and moves the black point,
     # so any ring-to-ring wiggle in it would print as rings
     if p.ring_mode == "exact" or p.sig_sigma > 0:
@@ -442,24 +545,44 @@ def radial_normalize_v2(composite, no_data, ci, cj, moon_r, p: RadialV2Params = 
 
     # 3. angular gradient compression
     if p.ac:
-        y = angular_compress(y, ci, cj, moon_r, Rpx, TH, **p.ac)
+        # start inside the hole, so that the correction covers every pixel with data
+        r_in = min(-3.0, float(Rpx[~hole].min()) - moon_r - 3.0)
+        y0 = y
+        y = angular_compress(y, ci, cj, moon_r, Rpx, TH, **{"r_in_px": r_in, **p.ac})
         y = y - profile_to_map(rprof(y), Rpx)   # ring median back to 0
+        y_all = y_all + (y - y0)                    # same (smooth) correction
     if parts is not None:
         parts["y1"] = y.cpu().numpy()
 
     # 4. display curve, radius-dependent black point, gentle fade
     t = sig ** p.bp
     x_lo = p.x_lo * t + p.bp_top * (1 - t)
-    if abs(p.k) < 1e-6:
-        u = (y - x_lo) / (p.x_hi - x_lo)
-    else:
-        a = torch.exp(p.k * x_lo)
-        u = (torch.exp(p.k * y) - a) / (math.exp(p.k * p.x_hi) - a)
     kk = 1.0 / p.soft
-    d = ((F.softplus(kk * u) - F.softplus(kk * (u - 1))) / kk).clamp(0, 1) * sig ** p.fade_gamma
+
+    def curve(y):
+        if abs(p.k) < 1e-6:
+            u = (y - x_lo) / (p.x_hi - x_lo)
+        else:
+            a = torch.exp(p.k * x_lo)
+            u = (torch.exp(p.k * y) - a) / (math.exp(p.k * p.x_hi) - a)
+        return ((F.softplus(kk * u) - F.softplus(kk * (u - 1))) / kk).clamp(0, 1) * sig ** p.fade_gamma
+    prom_soft = np.clip(distance_transform_edt(prom_np) / p.prom_grow_px, 0, 1).astype(np.float32)
+    # The corona layer is refilled after step 3 (same surface, now in y). What the real data have
+    # on top of it, inside the disk radius and in prominences, is compressed and kept separately.
+    y = behind(y)
+    layer = torch.maximum(torch.from_numpy(prom_soft).to(device), ((r_join - Rpx) / 2).clamp(0, 1))
+    e = layer * ~hole * (y_all - y)
+    over = (e - p.prom_knee).clamp(min=0)
+    e = e - over + p.prom_range * (1 - torch.exp(-over / (4 * p.prom_range)))
+    d = curve(y)
+    prom = curve(y + e) - d
 
     # 5. dark floor decays monotonically with r
     if p.floor_decay:
         d = decay_floor(d, Rpx, valid, moon_r, r_x, p)
-    d[Rpx <= moon_r] = 0.0
+    if parts is not None:
+        parts["corona"] = d.cpu().numpy()       # corona layer, continued smoothly into the disk
+        parts["prom"] = prom.cpu().numpy()
+    d = (d + prom).clamp(0, 1)
+    d[hole] = 0.0
     return d.cpu().numpy().astype(np.float32)

@@ -34,6 +34,8 @@ FFT_INWARD_MEDIAN_SPAN = 32
 UNSHARP_GAUSSIAN_SIGMAS = (1.0, 2.0, 4.0)
 UNSHARP_WEIGHTS = (12.0, 6.9282, 4.0)
 
+PROM_SIGMA, PROM_WEIGHT = 2.0, 2.5    # unsharp of the prominence layer
+
 VALID_THRESH = 0.9999
 RGB_DIM_QUOTIENTS = (0.25, 0.28, 0.37)
 
@@ -100,6 +102,10 @@ class Stage3Context:
     display_rgb: Optional[np.ndarray] = None                   # RGB image with vignette, ready for export; set by rgb_vignette_and_radial_pickle
     out_dir: Optional[Path] = None                             # where stage-3 outputs go; defaults to workdir (inputs are always read from workdir)
     radial_mode: str = "v2"                                    # display normalization: "v2" (radial_v2.py, default) or "legacy" (ring + arc mean tone map, p3 stretch); see RADIAL_MODES
+    merge_mode: str = "per_frame"                              # "per_frame" (default; every frame used wherever its own moon is not in the way) or "common" (union of all moon disks blanked); see merge.merge_to_composite
+    alignment: Any = None                                      # align.FrameAlignment: refined per-frame shift, moon track, gain, limb transmission; set by merge_to_composite in "per_frame" mode
+    display_corona: Optional[np.ndarray] = None                # radial mode v2: corona layer of `display`, continued smoothly into the moon and behind prominences; this is what the unsharp sees
+    display_prom: Optional[np.ndarray] = None                  # radial mode v2: what prominences / chromosphere add to it; sharpened mildly and added after the unsharp, which would burn them and draw dark halos
     limb_mode: str = "fill"                                    # unsharp at the limb: "fill" (moon filled smoothly before the unsharp, default) or "legacy" (black moon, one-sided blur + protected FFT coefficients; leaves a bright 1-px ring); see LIMB_MODES
 
     def __post_init__(self):
@@ -827,7 +833,12 @@ def radial_normalize_display(ctx: Stage3Context) -> None:
     mi_crop, mj_crop = ctx.mi_crop, ctx.mj_crop
 
     img_rgb = torch.from_numpy(composite_crop).to(device=device, dtype=torch.float32).unsqueeze(-1).expand(-1, -1, 3)
-    mi_crop, mj_crop, moon_r = find_moon(img_rgb, float(mi_crop), float(mj_crop))
+    if ctx.alignment is not None:
+        # the merge measured the moon track: use its middle instead of fitting the blanked area
+        mi_ref, mj_ref = ctx.alignment.moon.mean(0)
+        mi_crop, mj_crop, moon_r = mi_ref - ctx.r_lo, mj_ref - ctx.c_lo, ctx.alignment.moon_r
+    else:
+        mi_crop, mj_crop, moon_r = find_moon(img_rgb, float(mi_crop), float(mj_crop))
     ctx.mi_crop, ctx.mj_crop = float(mi_crop), float(mj_crop)
     ctx.moon_r_fitted = float(moon_r)
 
@@ -847,9 +858,16 @@ def radial_normalize_display(ctx: Stage3Context) -> None:
 
     if ctx.radial_mode == "v2":
         del img_rgb
+        if ctx.alignment is not None:
+            # per_frame merge: the area without data is smaller than the disk, and not round.
+            # Blank just that. (The legacy normalization needs a disk.)
+            ctx.moon_mask = ctx.no_data_crop.copy()
+        parts = {}
         ctx.display = radial_normalize_v2(
-            composite_crop, ctx.no_data_crop, float(mi_crop), float(mj_crop), float(moon_r), device=device
+            composite_crop, ctx.no_data_crop, float(mi_crop), float(mj_crop), float(moon_r), device=device,
+            hole=ctx.moon_mask, parts=parts,
         )
+        ctx.display_corona, ctx.display_prom = parts["corona"], parts["prom"]
         torch.cuda.empty_cache()
         title = "Radial normalize v2: glow subtraction, per-ring log, coarse angular compression"
     else:
@@ -885,6 +903,14 @@ def radial_normalize_display(ctx: Stage3Context) -> None:
     print(f"Saved {ctx.out_dir / 'v9-stage3_radial_normalize.png'}")
 
 
+def _sharpen_prominences(prom, hole):
+    """Plain mild unsharp of the prominence layer (they are bright and high-contrast already)."""
+    m = (~hole).astype(np.float32)
+    blur = gaussian_filter(prom * m, PROM_SIGMA) / np.maximum(gaussian_filter(m, PROM_SIGMA), 1e-3)
+    # bright cores gain contrast, but their surroundings are not darkened
+    return np.maximum(prom + PROM_WEIGHT * (prom - blur) * (prom != 0), np.minimum(prom, 0.0))
+
+
 def fft_unsharp_and_save(ctx: Stage3Context) -> None:
     """Sliding-patch FFT-smoothed unsharp (three σ); writes sharpened PNG and debug figure."""
     assert ctx.display is not None and ctx.moon_mask is not None
@@ -898,8 +924,11 @@ def fft_unsharp_and_save(ctx: Stage3Context) -> None:
 
     assert ctx.limb_mode in LIMB_MODES, (ctx.limb_mode, LIMB_MODES)
     moon_filled = ctx.limb_mode == "fill"
-    if moon_filled:
-        display = fill_moon_biharmonic(display, ctx.moon_mask, mi_crop, mj_crop, moon_r)
+    prom = None
+    if moon_filled and ctx.display_corona is not None:
+        display, prom = ctx.display_corona, ctx.display_prom
+    elif moon_filled:
+        display = fill_moon_biharmonic(display, ctx.moon_mask, mi_crop, mj_crop)
     display_for_blur = display
 
     diff_smooth_r2 = _sliding_diff_smooth_for_sigma(
@@ -919,6 +948,8 @@ def fft_unsharp_and_save(ctx: Stage3Context) -> None:
 
     combined_diff = strength_r2 * diff_smooth_r2 + strength_r4 * diff_smooth_r4 + strength_r8 * diff_smooth_r8
     sharpened = display + combined_diff
+    if prom is not None:
+        sharpened = sharpened + _sharpen_prominences(prom, ctx.moon_mask)
     sharpened = np.clip(sharpened, 0.0, 1.0)
     # Blank the disk: removes the fill, or (limb_mode "legacy") what the unsharp put back inside
     # it (the protected limb coefficients reconstruct the step at gain 1, then get multiplied by
