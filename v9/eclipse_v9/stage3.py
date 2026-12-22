@@ -23,7 +23,7 @@ import eclipse_v9.stage0  # noqa: F401
 from eclipse_v9.stage0 import find_moon
 from eclipse_v9.coords import cartesian_to_polar, polar_to_cartesian
 from eclipse_v9.merge import NO_DATA
-from eclipse_v9.color import FIT_HIGHLIGHTS, FLOOR, FLOORS, MIDTONES, colorize, scene_colors
+from eclipse_v9.color import FIT_HIGHLIGHTS, FLOOR, FLOORS, MIDTONES, apply_tone_curves, colorize, scene_colors
 from eclipse_v9.moon_fill import fill_moon_biharmonic
 from eclipse_v9.radial_v2 import radial_normalize_v2
 from eclipse_v9.utils import moon_median
@@ -107,7 +107,7 @@ class Stage3Context:
     alignment: Any = None                                      # align.FrameAlignment: refined per-frame shift, moon track, gain, limb transmission; set by merge_to_composite in "per_frame" mode
     display_corona: Optional[np.ndarray] = None                # radial mode v2: corona layer of `display`, continued smoothly into the moon and behind prominences; this is what the unsharp sees
     display_prom: Optional[np.ndarray] = None                  # radial mode v2: what prominences / chromosphere add to it; sharpened mildly and added after the unsharp, which would burn them and draw dark halos
-    color_mode: str = "false"                                  # final image: "corona" / "warm" / "butter" / "daylight" / "gold" (true colours, white reference; need color_crop from color.merge_color) or "false" (gray tinted blue); see color.COLOR_MODES
+    color_mode: str = "false"                                  # final image: "corona" / "warm" / "butter" / "daylight" / "gold" / "dusk" (true colours, white reference; need color_crop from color.merge_color) or "false" (gray tinted blue); see color.COLOR_MODES
     color_crop: Optional[np.ndarray] = None                    # merged linear camera RGB; set by color.merge_color
     color_dispersion: Optional[np.ndarray] = None              # (3, 2) px, atmospheric displacement of R, G, B relative to G; set by color.merge_color
     limb_mode: str = "fill"                                    # unsharp at the limb: "fill" (moon filled smoothly before the unsharp, default) or "legacy" (black moon, one-sided blur + protected FFT coefficients; leaves a bright 1-px ring); see LIMB_MODES
@@ -1013,7 +1013,7 @@ def rgb_vignette_and_radial_pickle(ctx: Stage3Context) -> None:
     qs = [(1.0 - dq) / (1.0 - exp_half) for dq in dim_quotients]
     scale = np.stack([1.0 - q * (1.0 - g) for q in qs], axis=-1)
     display_rgb = display_rgb * scale
-    display_rgb = np.clip(display_rgb, 0.0, 1.0)
+    display_rgb = apply_tone_curves(np.clip(display_rgb, 0.0, 1.0), ctx.color_mode)
     ctx.display_rgb = display_rgb
 
     fig, ax = plt.subplots(1, 1, figsize=(10, 10))

@@ -14,7 +14,8 @@ The sun was low, which has two effects:
               scattered sunlight), i.e. the view without reddening: white corona, blue sky;
               "warm" is half-way, like an eye partly adapted to the warm light; "butter" is a
               matter of taste: daylight shifted from orange to yellow, slightly lighter;
-              "gold" has the daylight colours, a near-black sky and unburnt highlights.
+              "gold" has the daylight colours, a near-black sky and unburnt highlights;
+              "dusk" is "gold" with a deep blue sky (hand-made tone curves).
 
 The final image is built like the real scene: sky light of one colour everywhere, plus corona and
 prominences in their own colour, with the brightness of the processed grayscale image.
@@ -27,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import tqdm
+from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter
 
 from eclipse_v9.align import TRANS_D, frame_chain
@@ -41,10 +43,19 @@ WHITE = {
     "butter": ((0.35, 0.15), (0.10, 0.10)),    # daylight with less red: yellow instead of orange/brown
     "daylight": ((0.0, 0.0), (0.0, 0.0)),
     "gold": ((0.0, 0.0), (0.0, 0.0)),          # daylight colours, near-black sky, highlights fitted
+    "dusk": ((0.0, 0.0), (0.0, 0.0)),          # gold + TONE_CURVES: deep blue sky
 }
 MIDTONES = {"butter": 0.85}        # exponent on the gray image (< 1: lighter); dark yellow looks brown
-FLOORS = {"gold": 0.04}             # instead of FLOOR
-FIT_HIGHLIGHTS = ("gold",)          # see colorize
+FLOORS = {"gold": 0.04, "dusk": 0.04}             # instead of FLOOR
+FIT_HIGHLIGHTS = ("gold", "dusk")          # see colorize
+# Final per-channel curves on the finished image, in 8-bit levels. "dusk" was drawn by hand in GIMP
+# on top of "gold" (shadows: less red, a bit more green, more blue) and fitted here.
+TONE_CURVE_X = (0, 8, 32, 64, 128, 192, 255)
+TONE_CURVES = {
+    "dusk": ((-6.3, 1.5, 25.4, 57.5, 123.1, 189.2, 255),
+             (5.7, 13.7, 37.5, 68.8, 131.8, 194.0, 255),
+             (18.1, 25.9, 49.6, 80.4, 140.1, 195.2, 255)),
+}
 COLOR_MODES = (*WHITE, "false")   # "false": the old gray tinted blue
 RAW_SAT = 0.93               # camera channel level treated as saturated (any channel)
 N_WORKERS = 8
@@ -263,3 +274,13 @@ def colorize(gray, corona, sky, midtones=1.0, floor=FLOOR, fit=False, hole=None)
     with np.errstate(divide="ignore", invalid="ignore"):
         k = np.where(d > 0, (1 - Y) / d, np.where(d < 0, -Y / d, np.inf)).min(-1, keepdims=True)
     return srgb_encode(np.clip(Y + np.clip(k, 0, 1) * d, 0, 1)).astype(np.float32)
+
+
+def apply_tone_curves(rgb, mode):
+    """The hand-made curves of TONE_CURVES on an sRGB image in [0, 1]; unchanged for other modes."""
+    if mode not in TONE_CURVES:
+        return rgb
+    out = np.empty_like(rgb)
+    for c, y in enumerate(TONE_CURVES[mode]):
+        out[..., c] = PchipInterpolator(TONE_CURVE_X, y)(rgb[..., c] * 255.0) / 255.0
+    return np.clip(out, 0.0, 1.0)
