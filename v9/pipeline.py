@@ -30,6 +30,7 @@ from eclipse_v9 import stage0 as s0
 from eclipse_v9 import stage1 as s1
 from eclipse_v9 import stage2 as s2
 from eclipse_v9.inputs import make_source, attach_source
+from eclipse_v9.color import COLOR_MODES, merge_color
 from eclipse_v9.merge import MERGE_MODES, merge_to_composite
 from eclipse_v9.stage3 import (
     RADIAL_MODES,
@@ -69,6 +70,13 @@ def _parse_args():
                          "own moon is not in the way, with refined per-frame alignment; shows "
                          "~20 px more of the inner corona) or common (blank the union of all moon "
                          "disks).")
+    ap.add_argument("--color", default="all", choices=["all", *COLOR_MODES],
+                    help="Final image(s): true colours with the inner corona as white (corona), as "
+                         "the camera recorded them, golden from the low sun (daylight), half-way "
+                         "(warm), daylight shifted to butter yellow (butter), daylight with "
+                         "near-black sky and unburnt highlights (gold), or gray tinted blue "
+                         "(false). Default: all. True colours need "
+                         "--merge-mode per_frame.")
     ap.add_argument("--start-stage", type=int, default=0, choices=[0, 1, 2, 3, 4],
                     help="Resume from an earlier run's saved files: 3 skips straight to "
                          "calibration, 4 to stage 3.")
@@ -80,6 +88,8 @@ if __name__ == "__main__":
     require_cuda()
 
     args = _parse_args()
+    if args.merge_mode != "per_frame" and args.color not in ("all", "false"):
+        raise SystemExit("--color corona/warm/butter/daylight/gold needs --merge-mode per_frame")
     seed_everything(SEED)
     if args.workdir is not None:
         WORKDIR = args.workdir
@@ -232,6 +242,12 @@ if __name__ == "__main__":
     crop_and_save_composite(ctx)
     radial_normalize_display(ctx)
     fft_unsharp_and_save(ctx)
-    rgb_vignette_and_radial_pickle(ctx)
+    modes = list(COLOR_MODES) if args.color == "all" else [args.color]
+    if args.merge_mode != "per_frame" and args.color == "all":
+        modes = ["false"]
+    if any(m != "false" for m in modes):
+        merge_color(ctx, source, dark_dir, WORKDIR / "v9-dark-rgb.npz")
+    for ctx.color_mode in modes:
+        rgb_vignette_and_radial_pickle(ctx)
 
     print("\nPipeline complete. Outputs in", WORKDIR)

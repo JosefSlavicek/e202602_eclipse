@@ -23,6 +23,7 @@ import eclipse_v9.stage0  # noqa: F401
 from eclipse_v9.stage0 import find_moon
 from eclipse_v9.coords import cartesian_to_polar, polar_to_cartesian
 from eclipse_v9.merge import NO_DATA
+from eclipse_v9.color import FIT_HIGHLIGHTS, FLOOR, FLOORS, MIDTONES, colorize, scene_colors
 from eclipse_v9.moon_fill import fill_moon_biharmonic
 from eclipse_v9.radial_v2 import radial_normalize_v2
 from eclipse_v9.utils import moon_median
@@ -106,6 +107,9 @@ class Stage3Context:
     alignment: Any = None                                      # align.FrameAlignment: refined per-frame shift, moon track, gain, limb transmission; set by merge_to_composite in "per_frame" mode
     display_corona: Optional[np.ndarray] = None                # radial mode v2: corona layer of `display`, continued smoothly into the moon and behind prominences; this is what the unsharp sees
     display_prom: Optional[np.ndarray] = None                  # radial mode v2: what prominences / chromosphere add to it; sharpened mildly and added after the unsharp, which would burn them and draw dark halos
+    color_mode: str = "false"                                  # final image: "corona" / "warm" / "butter" / "daylight" / "gold" (true colours, white reference; need color_crop from color.merge_color) or "false" (gray tinted blue); see color.COLOR_MODES
+    color_crop: Optional[np.ndarray] = None                    # merged linear camera RGB; set by color.merge_color
+    color_dispersion: Optional[np.ndarray] = None              # (3, 2) px, atmospheric displacement of R, G, B relative to G; set by color.merge_color
     limb_mode: str = "fill"                                    # unsharp at the limb: "fill" (moon filled smoothly before the unsharp, default) or "legacy" (black moon, one-sided blur + protected FFT coefficients; leaves a bright 1-px ring); see LIMB_MODES
 
     def __post_init__(self):
@@ -977,10 +981,20 @@ def rgb_vignette_and_radial_pickle(ctx: Stage3Context) -> None:
     """RGB + vignette PNG and v9-stage3_radial.pkl sidecar."""
     assert ctx.sharpened_fft_diff is not None and ctx.moon_mask is not None #and ctx.p3_at is not None
     gray = np.clip(ctx.sharpened_fft_diff.astype(np.float32), 0.0, 1.0)
-    R = gray
-    G = 0.16 + 0.84 * gray
-    B = 0.30 + 0.70 * gray
-    display_rgb = np.clip(np.stack([R, G, B], axis=-1), 0.0, 1.0)
+    if ctx.color_mode != "false":
+        assert ctx.color_crop is not None, "run color.merge_color first"
+        first = next(iter(ctx.exposure_groups.values()))[0]
+        display_rgb = colorize(gray, *scene_colors(
+            ctx.color_crop, ctx.moon_mask, ctx.mi_crop, ctx.mj_crop, ctx.moon_r, first.path, ctx.color_mode),
+            midtones=MIDTONES.get(ctx.color_mode, 1.0), floor=FLOORS.get(ctx.color_mode, FLOOR),
+            fit=ctx.color_mode in FIT_HIGHLIGHTS, hole=ctx.moon_mask)
+        dim_quotients = (float(np.mean(RGB_DIM_QUOTIENTS)),) * 3      # vignette must not tint
+    else:
+        R = gray
+        G = 0.16 + 0.84 * gray
+        B = 0.30 + 0.70 * gray
+        display_rgb = np.clip(np.stack([R, G, B], axis=-1), 0.0, 1.0)
+        dim_quotients = RGB_DIM_QUOTIENTS
 
     H, W = display_rgb.shape[0], display_rgb.shape[1]
     ci, cj = float(ctx.mi_crop), float(ctx.mj_crop)
@@ -996,7 +1010,7 @@ def rgb_vignette_and_radial_pickle(ctx: Stage3Context) -> None:
     r = np.sqrt((ii - ci) ** 2 + (jj - cj) ** 2)
     g = np.exp(-0.5 * (r / sigma) ** 2)
     exp_half = np.exp(-0.5)
-    qs = [(1.0 - dq) / (1.0 - exp_half) for dq in RGB_DIM_QUOTIENTS]
+    qs = [(1.0 - dq) / (1.0 - exp_half) for dq in dim_quotients]
     scale = np.stack([1.0 - q * (1.0 - g) for q in qs], axis=-1)
     display_rgb = display_rgb * scale
     display_rgb = np.clip(display_rgb, 0.0, 1.0)
@@ -1004,11 +1018,12 @@ def rgb_vignette_and_radial_pickle(ctx: Stage3Context) -> None:
 
     fig, ax = plt.subplots(1, 1, figsize=(10, 10))
     ax.imshow(display_rgb)
-    ax.set_title("RGB: R as-is; G (0,1)→(0.08,1); B (0,1)→(0.1,1)")
+    ax.set_title(f"RGB, colour mode {ctx.color_mode}")
     plt.tight_layout()
     plt.close(fig)
 
-    out_png = ctx.out_dir / "v9-stage3_rgb_rescaled.png"
+    name = "v9-stage3_rgb_rescaled.png" if ctx.color_mode == "false" else f"v9-stage3_color_{ctx.color_mode}.png"
+    out_png = ctx.out_dir / name
     Image.fromarray((display_rgb * 255).round().clip(0, 255).astype(np.uint8)).save(out_png)
     print(f"Saved {out_png}")
 

@@ -116,7 +116,15 @@ alignment — there is no re-registration after calibration.
   slope at every angle) and blanked again afterwards, so there is no limb step to sharpen.
   `Stage3Context.limb_mode="legacy"` keeps the black moon with energy-protected limb
   coefficients (leaves a bright 1-px ring).
-- **RGB + vignette** (`rgb_vignette_and_radial_pickle`): R = grayscale as-is,
+- **Colour merge** (`color.py`, `merge_color`): decodes the frames again in camera RGB and merges
+  them with the same poses, weights and masks; corrects atmospheric dispersion (red/blue displaced
+  by ~0.4 px); saves `v9-stage3_color.npy` (linear camera RGB). Needs `--merge-mode per_frame`.
+- **True colours** (`--color`, files `v9-stage3_color_<mode>.png`): sky light of one measured
+  colour plus corona/prominences in their own colour, brightness from the sharpened grayscale.
+  White reference: `corona` (inner corona white, low-sun reddening removed), `daylight` (as
+  recorded, golden), `warm` (half-way), `butter` (daylight shifted to a lighter yellow),
+  `gold` (daylight colours, near-black sky, broad brightness compressed so highlights keep detail).
+- **False colour + vignette** (`--color false`, `rgb_vignette_and_radial_pickle`): R = grayscale as-is,
   G = 0.16 + 0.84·gray, B = 0.30 + 0.70·gray, then a radial Gaussian vignette
   (per-channel strength 0.25/0.28/0.37), save `v9-stage3_rgb_rescaled.png`.
 
