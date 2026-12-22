@@ -103,8 +103,11 @@ alignment — there is no re-registration after calibration.
   Moon blanked in both.
 - **Sharpen** (`fft_unsharp_and_save`): sliding 256px-patch FFT-smoothed unsharp mask
   at three σ (1/2/4) with weights (12 / 6.93 / 4.0), with inward-median polar-median
-  filter, energy-protected limb coefficients (black disk in the mask removes step
-  edges) — the "sharpens streamers" step from the README.
+  filter — the "sharpens streamers" step from the README. The moon is first filled with a
+  smooth continuation of the corona (`moon_fill.py`: biharmonic, matches limb value and
+  slope at every angle) and blanked again afterwards, so there is no limb step to sharpen.
+  `Stage3Context.limb_mode="legacy"` keeps the black moon with energy-protected limb
+  coefficients (leaves a bright 1-px ring).
 - **RGB + vignette** (`rgb_vignette_and_radial_pickle`): R = grayscale as-is,
   G = 0.16 + 0.84·gray, B = 0.30 + 0.70·gray, then a radial Gaussian vignette
   (per-channel strength 0.25/0.28/0.37), save `v9-stage3_rgb_rescaled.png`.

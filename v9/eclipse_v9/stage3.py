@@ -23,6 +23,7 @@ import eclipse_v9.stage0  # noqa: F401
 from eclipse_v9.stage0 import find_moon
 from eclipse_v9.coords import cartesian_to_polar, polar_to_cartesian
 from eclipse_v9.merge import NO_DATA
+from eclipse_v9.moon_fill import fill_moon_biharmonic
 from eclipse_v9.radial_v2 import radial_normalize_v2
 from eclipse_v9.utils import moon_median
 
@@ -52,6 +53,7 @@ MOON_GROW_MAX_PX = 16.0
 # scaling already made its composite nearly proportional to brightness, so there's
 # nothing left here to correct for.
 RADIAL_MODES = ("v2", "legacy")   # display normalization in radial_normalize_display
+LIMB_MODES = ("fill", "legacy")   # how fft_unsharp_and_save handles the moon limb
 DISPLAY_GAMMA = 1.0
 DISPLAY_NORM_PERCENTILE = 99.9
 
@@ -98,6 +100,7 @@ class Stage3Context:
     display_rgb: Optional[np.ndarray] = None                   # RGB image with vignette, ready for export; set by rgb_vignette_and_radial_pickle
     out_dir: Optional[Path] = None                             # where stage-3 outputs go; defaults to workdir (inputs are always read from workdir)
     radial_mode: str = "v2"                                    # display normalization: "v2" (radial_v2.py, default) or "legacy" (ring + arc mean tone map, p3 stretch); see RADIAL_MODES
+    limb_mode: str = "fill"                                    # unsharp at the limb: "fill" (moon filled smoothly before the unsharp, default) or "legacy" (black moon, one-sided blur + protected FFT coefficients; leaves a bright 1-px ring); see LIMB_MODES
 
     def __post_init__(self):
         self.out_dir = Path(self.workdir) if self.out_dir is None else Path(self.out_dir)
@@ -414,14 +417,18 @@ def _sliding_diff_smooth_for_sigma(
     stride,
     area_tol=0.05,
     protect_energy_frac=0.9999,
+    moon_filled=False,
 ):
-    blurred_plain = gaussian_filter(display_for_blur, sigma=blur_sigma, mode="nearest")
-    fancy_cart = _fancy_polar_blur_cartesian(
-        display_for_blur, blur_sigma, mi_crop, mj_crop, moon_r, dev, torch.float32
-    )
-    blurred = _radial_blend_fancy_plain(
-        fancy_cart, blurred_plain, mi_crop, mj_crop, moon_r, blur_sigma
-    )
+    """moon_filled: the disk holds a smooth continuation of the corona (moon_fill.py), so there is
+    no limb step: plain blur everywhere, and no FFT coefficients to protect."""
+    blurred = gaussian_filter(display_for_blur, sigma=blur_sigma, mode="nearest")
+    if not moon_filled:
+        fancy_cart = _fancy_polar_blur_cartesian(
+            display_for_blur, blur_sigma, mi_crop, mj_crop, moon_r, dev, torch.float32
+        )
+        blurred = _radial_blend_fancy_plain(
+            fancy_cart, blurred, mi_crop, mj_crop, moon_r, blur_sigma
+        )
     diff_np = (display.astype(np.float32) - blurred.astype(np.float32))
     H_d, W_d = display.shape
     assert H_d >= a and W_d >= a, (H_d, W_d, a)
@@ -448,7 +455,7 @@ def _sliding_diff_smooth_for_sigma(
             f1 = n_out / tot
             tc_i = r0 + 0.5 * (a - 1)
             tc_j = c0 + 0.5 * (a - 1)
-            if f0 == 0 or f1 == 0 or min(f0, f1) < area_tol:
+            if moon_filled or f0 == 0 or f1 == 0 or min(f0, f1) < area_tol:
                 F_fft = torch.fft.fft2(p_w)
                 Fs = torch.fft.fftshift(F_fft)
                 Fs_proc = _fftshift_complex_polar_preprocess(Fs, inward_median_span)
@@ -889,25 +896,32 @@ def fft_unsharp_and_save(ctx: Stage3Context) -> None:
     display = ctx.display
     mi_crop, mj_crop, moon_r = ctx.mi_crop, ctx.mj_crop, ctx.moon_r
 
+    assert ctx.limb_mode in LIMB_MODES, (ctx.limb_mode, LIMB_MODES)
+    moon_filled = ctx.limb_mode == "fill"
+    if moon_filled:
+        display = fill_moon_biharmonic(display, ctx.moon_mask, mi_crop, mj_crop, moon_r)
     display_for_blur = display
 
     diff_smooth_r2 = _sliding_diff_smooth_for_sigma(
-        display_for_blur, display_for_blur, UNSHARP_GAUSSIAN_SIGMAS[0], inward_median_span, mi_crop, mj_crop, moon_r, dev, a, stride
+        display_for_blur, display_for_blur, UNSHARP_GAUSSIAN_SIGMAS[0], inward_median_span, mi_crop, mj_crop, moon_r, dev, a, stride,
+        moon_filled=moon_filled,
     )
     torch.cuda.empty_cache()
     diff_smooth_r4 = _sliding_diff_smooth_for_sigma(
-        display_for_blur, display_for_blur, UNSHARP_GAUSSIAN_SIGMAS[1], inward_median_span, mi_crop, mj_crop, moon_r, dev, a, stride
+        display_for_blur, display_for_blur, UNSHARP_GAUSSIAN_SIGMAS[1], inward_median_span, mi_crop, mj_crop, moon_r, dev, a, stride,
+        moon_filled=moon_filled,
     )
     torch.cuda.empty_cache()
     diff_smooth_r8 = _sliding_diff_smooth_for_sigma(
-        display_for_blur, display_for_blur, UNSHARP_GAUSSIAN_SIGMAS[2], inward_median_span, mi_crop, mj_crop, moon_r, dev, a, stride
+        display_for_blur, display_for_blur, UNSHARP_GAUSSIAN_SIGMAS[2], inward_median_span, mi_crop, mj_crop, moon_r, dev, a, stride,
+        moon_filled=moon_filled,
     )
 
     combined_diff = strength_r2 * diff_smooth_r2 + strength_r4 * diff_smooth_r4 + strength_r8 * diff_smooth_r8
     sharpened = display + combined_diff
     sharpened = np.clip(sharpened, 0.0, 1.0)
-    # `display` is already blanked here; this removes what the unsharp put back inside the disk
-    # (the protected limb coefficients reconstruct the step at gain 1, then get multiplied by
+    # Blank the disk: removes the fill, or (limb_mode "legacy") what the unsharp put back inside
+    # it (the protected limb coefficients reconstruct the step at gain 1, then get multiplied by
     # the UNSHARP_WEIGHTS).
     sharpened[ctx.moon_mask] = 0.0
     ctx.sharpened_fft_diff = sharpened

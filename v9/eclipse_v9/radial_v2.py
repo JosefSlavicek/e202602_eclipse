@@ -184,7 +184,10 @@ def ring_profile_exact(V, valid, ci, cj, moon_r, r_x, stat="median", sigma_px=0.
     rc, prof = rc[ok], prof[ok]
     if sigma_px > 0:
         prof = gaussian_filter1d(prof, sigma_px / dr, mode="nearest")
-    f = lambda rr: np.interp(rr, rc, prof)
+    # rows closer to the limb would mix in masked pixels: continue the profile linearly inwards
+    near = rc < rc[0] + 10
+    slope = np.polyfit(rc[near], prof[near], 1)[0]
+    f = lambda rr: np.interp(rr, rc, prof) + slope * np.minimum(np.maximum(rr, moon_r - 4) - rc[0], 0)
     return extend_logr(f, r_x)
 
 
@@ -237,17 +240,18 @@ def angular_glow_factor(I, Rpx, TH, valid, moon_r, n_sect=36, kmax=2, r_lo=3.0, 
     return A
 
 
-def fill_moon(x, Rpx, TH, moon_r, band=(2.0, 8.0), n_th=1440):
-    """Inside r < moon_r + band[0]: copy the angular profile of a thin ring just outside."""
+def fill_moon(x, Rpx, TH, moon_r, band=(0.0, 6.0), n_th=1440):
+    """Inside the disk (r <= moon_r): copy the angular profile of a thin ring just outside.
+    Every pixel outside the disk is real data and is kept (prominences reach the last pixel)."""
     s = ((TH + np.pi) / (2 * np.pi) * n_th).long().clamp(max=n_th - 1)
-    ring = (Rpx >= moon_r + band[0]) & (Rpx < moon_r + band[1])
+    ring = (Rpx > moon_r + band[0]) & (Rpx < moon_r + band[1])
     # weighted bincount on CUDA is not deterministic (the pipeline runs with
     # torch.use_deterministic_algorithms); the ring is small, so sum it on the CPU
     si, xi = s[ring].cpu().numpy(), x[ring].double().cpu().numpy()
     prof = np.bincount(si, weights=xi, minlength=n_th) / np.maximum(np.bincount(si, minlength=n_th), 1)
     prof = torch.from_numpy(prof.astype(np.float32)).to(x.device)
     prof = (torch.roll(prof, 1) + 2 * prof + torch.roll(prof, -1)) / 4
-    inside = Rpx < moon_r + band[0]
+    inside = Rpx <= moon_r
     x = x.clone()
     x[inside] = prof[s[inside]]
     return x
