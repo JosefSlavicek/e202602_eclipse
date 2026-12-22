@@ -92,7 +92,10 @@ alignment — there is no re-registration after calibration.
     ln(I − glow) by its exact ring mean (as legacy, so no concentric bands); compress only
     the coarse (4°) angular contrast at hole/streamer boundaries with a sign-preserving
     ring integral (no "triangle", fine rays/plumes/loops keep full contrast); ratio-like
-    display curve whose black point rises where the ring is background → `ctx.display`.
+    display curve whose black point rises where the ring is background;
+    finally the dark floor (1 % ring quantile) is remapped to decay monotonically with r,
+    removing the 1.3–2.5 R bump left by the compression (median and brighter unchanged)
+    → `ctx.display`.
   - `legacy`: polar transform + inner-rows extrapolation, sliding-window polar mean tone
     map (0.5×mean→0.4, 2×mean→1.0, two window sizes), then p3-percentile stretch
     ([p3, 1] → [0, 1]) in polar space → `ctx.display`.

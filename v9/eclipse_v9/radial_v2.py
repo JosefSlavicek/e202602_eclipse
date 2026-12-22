@@ -40,8 +40,12 @@ Pipeline
        x_lo(r) moves from x_lo (near the sun) towards bp_top as sig(r)^bp falls, so far out,
        where the ring median is background, the background maps to black.
        Finally multiplied by sig(r)^fade_gamma (gentle natural fade of the outer corona).
+  5. Floor decay (`floor_decay`): step 3 lifts the dark floor of the rings into a bump at
+       1.3-2.5 R. The 1 % quantile of each ring is pulled down to the lower convex hull of its
+       radial profile (starts at the limb value, never rises, rejoins at ~3 R) with a smooth
+       monotone remap per ring; the ring median and everything brighter are unchanged.
 
-Steps 1, 2, 4 are functions of r only or per-ring monotone maps: they cannot create angular
+Steps 1, 2, 4, 5 are functions of r only or per-ring monotone maps: they cannot create angular
 structure. Step 3 only adds a smooth field; the coarse slope keeps its sign (0 < 1-(1-phi)s),
 so coarse angular reversals stay near zero (no 'triangle'). At fine scale, a real dip that
 sits on a compressed slope can become a small local minimum.
@@ -77,6 +81,10 @@ class RadialV2Params:
     ring_sigma_px: float = 0.0             # "exact" mode: optional Gaussian smoothing in r (px)
     floor_sigma: float = 0.06              # smoothing of the glow floor profile (ln r units)
     sig_sigma: float = 0.04                # extra smoothing of ln sig(r) (ln r units), 0 = off
+    floor_decay: bool = True               # step 5: make the dark floor of the rings decay with r
+    floor_q: float = 0.01                  # ring quantile that defines the dark floor
+    floor_decay_sigma: float = 0.02        # smoothing of the floor / median profiles (ln r units)
+    floor_knee: float = 0.3                # softness of the remap where it joins identity (median)
 
 
 # ----------------------------------------------------------------------------- ring statistics
@@ -323,6 +331,43 @@ def angular_compress(y, ci, cj, moon_r, Rpx, TH, sigma_deg=4.0, sigma_r_frac=0.0
     return y + torch.where(inside, Dc, torch.zeros_like(Dc))
 
 
+# ----------------------------------------------------------------------------- floor decay
+def lower_hull(x, y):
+    """Lower convex hull of the samples (x, y), evaluated at x."""
+    h = []
+    for i in range(len(x)):
+        while len(h) > 1 and ((y[h[-1]] - y[h[-2]]) * (x[i] - x[h[-2]])
+                              >= (y[i] - y[h[-2]]) * (x[h[-1]] - x[h[-2]])):
+            h.pop()
+        h.append(i)
+    return np.interp(x, x[h], y[h])
+
+
+def decay_floor(d, Rpx, valid, moon_r, r_x, p, bin_w=2.0, r_end_R=4.5):
+    """Remove the 1.3-2.5 R bump of the ring floor that the angular compression leaves.
+
+    F(r) = floor_q quantile of each ring, m(r) = ring median. Target T(r) = lower convex hull of
+    F: it starts at the original limb value, never rises, and rejoins F tangentially (~3 R).
+    Each ring is remapped by d -> d - (F - T) h((m - d) / (m - F)), h(0) = h'(0) = 0, h(1) = 1:
+    floor -> target, median and brighter unchanged. The remap is monotone in d, so it cannot
+    reverse an angular gradient; its coefficients are smooth in r, so it adds no rings."""
+    rc, Q = ring_quantiles(d, Rpx, valid, [p.floor_q, 0.5], bin_w=bin_w)
+    r_end = r_end_R * moon_r if r_x is None else min(r_end_R * moon_r, r_x)
+    ok = np.isfinite(Q).all(0) & (rc > moon_r + 3) & (rc < r_end)
+    rc, Q = rc[ok], Q[:, ok]
+    F_s, m_s = [smooth_profile_logr(rc, q, p.floor_decay_sigma, moon_r)(rc) for q in Q]
+    T_s = lower_hull(rc, F_s)
+    i_min = int(np.argmin(T_s))
+    T_s[i_min:] = F_s[i_min:]              # past its minimum the hull would turn up: keep F
+    shift = F_s - T_s
+    s_map = profile_to_map(lambda r: np.interp(r, rc, shift, right=0.0), Rpx)
+    F_map = profile_to_map(lambda r: np.interp(r, rc, F_s), Rpx)
+    m_map = profile_to_map(lambda r: np.interp(r, rc, m_s), Rpx)
+    x = ((m_map - d) / (m_map - F_map).clamp(min=1e-4)).clamp(min=0)
+    c = p.floor_knee
+    return (d - s_map * x * x * (1 + c) / (x + c)).clamp(0, 1)
+
+
 # ----------------------------------------------------------------------------- main
 @torch.no_grad()
 def radial_normalize_v2(composite, no_data, ci, cj, moon_r, p: RadialV2Params = None, device="cuda",
@@ -408,5 +453,9 @@ def radial_normalize_v2(composite, no_data, ci, cj, moon_r, p: RadialV2Params = 
         u = (torch.exp(p.k * y) - a) / (math.exp(p.k * p.x_hi) - a)
     kk = 1.0 / p.soft
     d = ((F.softplus(kk * u) - F.softplus(kk * (u - 1))) / kk).clamp(0, 1) * sig ** p.fade_gamma
+
+    # 5. dark floor decays monotonically with r
+    if p.floor_decay:
+        d = decay_floor(d, Rpx, valid, moon_r, r_x, p)
     d[Rpx <= moon_r] = 0.0
     return d.cpu().numpy().astype(np.float32)

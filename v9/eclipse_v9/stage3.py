@@ -804,7 +804,8 @@ def radial_normalize_display(ctx: Stage3Context) -> None:
 
     ctx.radial_mode selects the normalization:
       "v2" (default): radial_v2.radial_normalize_v2 -- glow subtraction, exact per-ring log
-          normalization, coarse angular contrast compression, ratio-like display curve.
+          normalization, coarse angular contrast compression, ratio-like display curve,
+          monotone decay of the dark floor with radius.
       "legacy": polar ring + ±27° arc mean tone map (mean/2→0.4, 2×mean→1), then p3 stretch.
 
     The growth (`_grow_moon_over_no_data`) doesn't affect the normalization itself -- it's
