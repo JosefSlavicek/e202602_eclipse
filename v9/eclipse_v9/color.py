@@ -15,7 +15,8 @@ The sun was low, which has two effects:
               "warm" is half-way, like an eye partly adapted to the warm light; "butter" is a
               matter of taste: daylight shifted from orange to yellow, slightly lighter;
               "gold" has the daylight colours, a near-black sky and unburnt highlights;
-              "dusk" is "gold" with a deep blue sky (hand-made tone curves).
+              "dusk" is "gold" with a deep blue sky (hand-made tone curves);
+              "dusk_glow_soft/medium/strong" make "dusk" shine (add_glow).
 
 The final image is built like the real scene: sky light of one colour everywhere, plus corona and
 prominences in their own colour, with the brightness of the processed grayscale image.
@@ -29,7 +30,7 @@ import numpy as np
 import torch
 import tqdm
 from scipy.interpolate import PchipInterpolator
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, map_coordinates
 
 from eclipse_v9.align import TRANS_D, frame_chain
 from eclipse_v9.merge import LIMB_FULL_PX, LIMB_MIN_PX
@@ -56,7 +57,13 @@ TONE_CURVES = {
              (5.7, 13.7, 37.5, 68.8, 131.8, 194.0, 255),
              (18.1, 25.9, 49.6, 80.4, 140.1, 195.2, 255)),
 }
-COLOR_MODES = (*WHITE, "false")   # "false": the old gray tinted blue
+# Glow on top of a finished look, see add_glow: (falloff, bloom, exposure).
+GLOWS = {
+    "dusk_glow_soft": (0.22, 0.6, 1.5),
+    "dusk_glow_medium": (0.30, 0.9, 1.6),
+    "dusk_glow_strong": (0.38, 1.2, 1.7),
+}
+COLOR_MODES = (*WHITE, *GLOWS, "false")   # "false": the old gray tinted blue
 RAW_SAT = 0.93               # camera channel level treated as saturated (any channel)
 N_WORKERS = 8
 FLOOR = 0.14                 # display level of the sky far out and of the moon (sRGB-encoded)
@@ -284,3 +291,66 @@ def apply_tone_curves(rgb, mode):
     for c, y in enumerate(TONE_CURVES[mode]):
         out[..., c] = PchipInterpolator(TONE_CURVE_X, y)(rgb[..., c] * 255.0) / 255.0
     return np.clip(out, 0.0, 1.0)
+
+
+def base_mode(mode):
+    """The look a glow mode is built on ("dusk_glow_soft" -> "dusk"); other modes unchanged."""
+    return mode.split("_glow_")[0]
+
+
+def _blur_coarse(a, sigma, step):
+    """Gaussian blur of a large image, computed on a grid coarser by `step`."""
+    H, W = a.shape
+    b = np.pad(a, ((0, -H % step), (0, -W % step)), mode="edge")
+    b = b.reshape(b.shape[0] // step, step, -1, step).mean((1, 3))
+    b = gaussian_filter(b, sigma / step, mode="nearest")
+    ij = np.meshgrid((np.arange(H) + 0.5) / step - 0.5, (np.arange(W) + 0.5) / step - 0.5, indexing="ij")
+    return map_coordinates(b, ij, order=1, mode="nearest").astype(np.float32)
+
+
+def add_glow(rgb, radiance, hole, ci, cj, moon_r, mode):
+    """Make the finished sRGB image `rgb` ([0, 1]) look like light instead of paint.
+
+    The processing evens out the brightness of the corona to show its structure, and an evenly
+    bright surface looks painted. Added here, in linear light and on top of the sky:
+      falloff   part of the true brightness: (smoothed radiance)^falloff, with a lower limit so
+                that far streamers keep their reach;
+      bloom     light spilling over the surroundings (three scales), faintly over the moon too;
+      exposure  a film-like shoulder per channel: the brightest gold turns pale, not flat.
+    Fine structure gets a little extra contrast because the glow softens it. Prominences are held
+    back so that they stay pink. Other modes are returned unchanged."""
+    if mode not in GLOWS:
+        return rgb
+    falloff, bloom, exposure = GLOWS[mode]
+    MOON, REACH, DETAIL, SAT = 0.15, 0.6, 1.25, 1.12
+    luma = LUMA.astype(np.float32)
+    r = np.hypot(np.arange(rgb.shape[0], dtype=np.float32)[:, None] - ci,
+                 np.arange(rgb.shape[1], dtype=np.float32)[None] - cj) / moon_r
+    far = (r > 8.0) & (r < 8.6) & ~hole
+    assert far.any(), "frame too small to measure the sky at 8 moon radii"
+    lin = srgb_decode(rgb).astype(np.float32)
+    sky = np.median(lin[far], axis=0)
+    light = np.maximum(lin - sky, 0)
+    del lin
+    m = (~hole).astype(np.float32)
+    rad = np.where(hole, 0, radiance).astype(np.float32)
+    B = _blur_coarse(rad, 24, 8) / np.maximum(_blur_coarse(m, 24, 8), 0.02)
+    B = np.maximum(B - np.median(rad[far]), 1e-4)
+
+    ratio = light[..., 0] / np.maximum(light[..., 1], 1e-4)          # red / green: 1.9 corona, > 3 hydrogen
+    prom = gaussian_filter((np.clip(ratio - 2.4, 0, 1) * (B > 0.8) * ~hole).astype(np.float32), 1.0)[..., None]
+    gain = (REACH ** 4 + np.minimum(B ** falloff, 6) ** 4) ** 0.25
+    L = light @ luma
+    base = _blur_coarse(L * m, 14, 4) / np.maximum(_blur_coarse(m, 14, 4), 0.05)
+    gain = gain * np.clip(1 + (DETAIL - 1) * (L - base) / np.maximum(base, 0.004), 0.4, 1.8) * m
+    S = light * gain[..., None]
+    Y = (S @ luma)[..., None]
+    S = np.maximum(Y + SAT * (S - Y), 0) * (1 - 0.62 * prom)
+    src = S * (1 - 0.7 * prom)
+    glow = np.zeros_like(S)
+    for sigma, share, step in ((10, 0.35, 4), (40, 0.35, 8), (160, 0.30, 8)):
+        for c in range(3):
+            glow[..., c] += share * _blur_coarse(src[..., c], sigma, step)
+    glow *= np.where(hole, MOON, 1.0)[..., None].astype(np.float32) * (1 - 0.5 * prom)
+    out = sky + (1 - np.exp(-exposure * (S + bloom * glow))) * (1 - sky)
+    return np.clip(srgb_encode(out), 0, 1).astype(np.float32)

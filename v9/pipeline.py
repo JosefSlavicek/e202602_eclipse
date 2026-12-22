@@ -74,7 +74,8 @@ def _parse_args():
                     help="Final image(s): true colours with the inner corona as white (corona), as "
                          "the camera recorded them, golden from the low sun (daylight), half-way "
                          "(warm), daylight shifted to butter yellow (butter), daylight with "
-                         "near-black sky and unburnt highlights (gold), gold with deep blue sky (dusk), or gray tinted blue "
+                         "near-black sky and unburnt highlights (gold), gold with deep blue sky (dusk), dusk that "
+                         "shines (dusk_glow_soft/medium/strong), or gray tinted blue "
                          "(false). Default: all. True colours need "
                          "--merge-mode per_frame.")
     ap.add_argument("--start-stage", type=int, default=0, choices=[0, 1, 2, 3, 4],
@@ -89,7 +90,7 @@ if __name__ == "__main__":
 
     args = _parse_args()
     if args.merge_mode != "per_frame" and args.color not in ("all", "false"):
-        raise SystemExit("--color corona/warm/butter/daylight/gold/dusk needs --merge-mode per_frame")
+        raise SystemExit("--color: true colours need --merge-mode per_frame")
     seed_everything(SEED)
     if args.workdir is not None:
         WORKDIR = args.workdir
