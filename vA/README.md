@@ -22,9 +22,10 @@
   walks the algorithm step by step and is the closest on-disk example of the plain,
   human-readable comment style vA wants.
 
-**Where it stands:** piece 1 in progress — ingestion: scan the `lights/` folder
-(EXIF + sensor brightness), group frames by exposure time, print the groups
-(`python vA/pipeline.py`). No moon detection, calibration, stacking or outputs yet.
+**Where it stands:** piece 1 + 2 in progress — ingestion (scan `lights/`: EXIF + sensor
+brightness, exposure groups) **and** the dark-current model (fit bias + rate from
+`darks/`), printed by `python vA/pipeline.py`. No flat field, moon detection, stacking or
+outputs yet.
 
 **What v9 does, in brief (the target behavior):** decode NEF raws, calibrate + dark/flat
 correct, register cross-exposure, merge on one physical brightness scale with the moon

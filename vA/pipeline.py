@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """vA -- clean-room rebuild of the eclipse pipeline.
 
-For now this runs ingestion only: find the NEF frames and print the
-per-exposure-time groups the pipeline works on. Later stages layer on top.
+For now this runs ingestion + dark calibration only: find the lights/ frames and print
+the per-exposure-time groups, then fit the dark-current model from darks/. Later
+stages layer on top.
 """
 
 import argparse
@@ -27,6 +28,7 @@ from eclipse_vA.inputs import (
     group_by_exposure,
     print_exposure_groups,
 )
+from eclipse_vA.darkcal import fit_dark_model, print_report
 
 DEFAULT_NEF_DIR = Path("/home/slavik/e202602_eclipse/my_raws")
 
@@ -46,6 +48,9 @@ def main():
     exposure_groups = group_by_exposure(image_infos)
     print(f"Exposure groups: {len(exposure_groups)}")
     print_exposure_groups(exposure_groups)
+
+    dark_model = fit_dark_model(Path(args.nef_dir) / "darks")
+    print_report(dark_model)
 
 
 if __name__ == "__main__":
