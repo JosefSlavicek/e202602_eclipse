@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """vA -- clean-room rebuild of the eclipse pipeline.
 
-For now this runs ingestion + dark calibration only: find the lights/ frames and print
-the per-exposure-time groups, then fit the dark-current model from darks/. Later
-stages layer on top.
+For now this runs ingestion + dark calibration + flat-field fit: find the lights/ frames
+and print the per-exposure-time groups, then fit the dark-current model from darks/ and
+the flat-field model from flats/. Later stages layer on top.
 """
 
 import argparse
@@ -29,6 +29,7 @@ from eclipse_vA.inputs import (
     print_exposure_groups,
 )
 from eclipse_vA.darkcal import fit_dark_model, print_report
+from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
 
 DEFAULT_NEF_DIR = Path("/home/slavik/e202602_eclipse/my_raws")
 
@@ -37,7 +38,7 @@ def main():
     ap = argparse.ArgumentParser(description="vA eclipse pipeline")
     ap.add_argument(
         "--nef-dir", type=Path, default=DEFAULT_NEF_DIR,
-        help="Folder holding lights/ and darks/ (default: %(default)s)",
+        help="Folder holding lights/, darks/ and flats/ (default: %(default)s)",
     )
     args = ap.parse_args()
 
@@ -51,6 +52,9 @@ def main():
 
     dark_model = fit_dark_model(Path(args.nef_dir) / "darks")
     print_report(dark_model)
+
+    flat_model = fit_flat_model(Path(args.nef_dir) / "flats", dark_model=dark_model)
+    print_flat_report(flat_model)
 
 
 if __name__ == "__main__":
