@@ -22,6 +22,22 @@ WHITE_LEVEL = 16383
 RAW_SPAN = float(WHITE_LEVEL - BLACK_LEVEL)
 
 
+def enumerate_frames(folder):
+    """Sorted list of .NEF/.nef files directly inside `folder`."""
+    folder = Path(folder)
+    return sorted(list(folder.glob("*.NEF")) + list(folder.glob("*.nef")))
+
+
+def decode_nef_linear(path):
+    """Decode a .NEF to a [0,1] float32 luminance array via rawpy."""
+    with rawpy.imread(str(path)) as raw:
+        rgb = raw.postprocess(
+            gamma=(1, 1), no_auto_bright=True, output_bps=16,
+            user_wb=[1.0, 1.0, 1.0, 1.0], user_flip=0,
+        )
+    return rgb.astype(np.float32).mean(axis=2) / 65535.0
+
+
 @dataclass
 class ImageInfo:
     """One frame: where it lives and what it was."""
@@ -69,19 +85,12 @@ class NefSource:
         # only the frames under lights/ are read here.
         self.nef_dir = Path(nef_dir) / "lights"
 
-    def _nef_files(self):
-        return sorted(list(self.nef_dir.glob("*.NEF")) + list(self.nef_dir.glob("*.nef")))
-
     def scan(self):
         """Enumerate all frames: size, average brightness, exposure time, timestamp."""
         infos = []
-        for nef in self._nef_files():
+        for nef in enumerate_frames(self.nef_dir):
             with rawpy.imread(str(nef)) as raw:
-                # raw_image_visible is the sensor data before rawpy's processing pipeline
-                # runs, so unlike postprocess() it is never auto-rotated/flipped by the
-                # camera's orientation sensor -- already in the sensor's own layout.
                 vis = raw.raw_image_visible
-                # read inside the `with` block -- the view is freed on exit
                 h, w = int(vis.shape[0]), int(vis.shape[1])
                 mean_code = float(vis.astype(np.float32).mean())
             avg_brightness = max(0.0, (mean_code - BLACK_LEVEL) / RAW_SPAN)
