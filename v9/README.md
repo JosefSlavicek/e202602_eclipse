@@ -2,8 +2,7 @@
 
 v9 is a self-contained copy of v8: same `vN/eclipse_vN/` convention v3 established, no
 cross-version imports, all imports/paths/outputs under `v9/`/`eclipse_v9/` so it runs and
-fails on its own. v9 is meant to live independently of v8 — v8 can be deleted later without
-breaking v9. The provenance below still describes v8's history (which v9 inherits unchanged).
+fails on its own. v9 is meant to live independently of v8 — v8 has since been deleted and v9 does not depend on it. The provenance below still describes v8's history (which v9 inherits unchanged).
 
 v8 is a self-contained copy of v7 (no cross-version imports), pared down to exactly one
 configuration: `pipeline.py` now takes only `--nef-dir`, `--workdir`,
