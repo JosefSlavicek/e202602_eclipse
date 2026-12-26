@@ -28,14 +28,24 @@ def enumerate_frames(folder):
     return sorted(list(folder.glob("*.NEF")) + list(folder.glob("*.nef")))
 
 
-def decode_nef_linear(path):
-    """Decode a .NEF to a [0,1] float32 luminance array via rawpy."""
+def decode_nef_rgb(path):
+    """Decode a .NEF to a linear (H, W, 3) uint16 array via rawpy."""
     with rawpy.imread(str(path)) as raw:
-        rgb = raw.postprocess(
+        # user_flip=0: never rotate, so that a pixel is the same sensor spot in every frame.
+        return raw.postprocess(
             gamma=(1, 1), no_auto_bright=True, output_bps=16,
             user_wb=[1.0, 1.0, 1.0, 1.0], user_flip=0,
         )
+
+
+def rgb_to_gray(rgb):
+    """Mean of R, G, B as float32 in [0, 1]."""
     return rgb.astype(np.float32).mean(axis=2) / 65535.0
+
+
+def decode_nef_linear(path):
+    """Decode a .NEF to a [0,1] float32 array, the mean of R, G, B."""
+    return rgb_to_gray(decode_nef_rgb(path))
 
 
 @dataclass
@@ -81,7 +91,7 @@ class NefSource:
     """Reads the lights/ folder of a NEF-only run."""
 
     def __init__(self, nef_dir):
-        # nef_dir is the my_raws/-style parent holding lights/ and darks/;
+        # nef_dir is the my_raws/-style parent holding lights/, darks/, flats/;
         # only the frames under lights/ are read here.
         self.nef_dir = Path(nef_dir) / "lights"
 

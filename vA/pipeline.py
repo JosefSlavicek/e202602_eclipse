@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """vA -- clean-room rebuild of the eclipse pipeline.
 
-For now this runs ingestion + dark calibration + flat-field fit: find the lights/ frames
-and print the per-exposure-time groups, then fit the dark-current model from darks/ and
-the flat-field model from flats/. Later stages layer on top.
+For now this finds the lights/ frames and prints the per-exposure-time groups, fits the
+dark-current model from darks/ and the flat-field model from flats/, and saves the corrected
+lights. Later stages layer on top.
 """
 
 import argparse
@@ -30,8 +30,11 @@ from eclipse_vA.inputs import (
 )
 from eclipse_vA.darkcal import fit_dark_model, print_report
 from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
+from eclipse_vA.lightprep import prepare_lights
 
 DEFAULT_NEF_DIR = Path("/home/slavik/e202602_eclipse/my_raws")
+# Intermediate files, about 40 GB. Every run overwrites them.
+WORKDIR = Path("/home/slavik/tmp/eclipse_vA_run")
 
 
 def main():
@@ -55,6 +58,9 @@ def main():
 
     flat_model = fit_flat_model(Path(args.nef_dir) / "flats", dark_model=dark_model)
     print_flat_report(flat_model)
+
+    prepare_lights(image_infos, WORKDIR / "lights", dark_model, flat_model)
+    print(f"Prepared lights saved in {WORKDIR / 'lights'}")
 
 
 if __name__ == "__main__":
