@@ -1,8 +1,8 @@
 """NEF ingestion: find the frames, read their exposure time and timestamp.
 
 Everything the pipeline needs about a frame is in ImageInfo. The source just knows
-how to enumerate frames and read one; later stages (moon detection, calibration)
-will read the same records and pick off what they need.
+how to enumerate frames and read one; later stages read the same records and pick off
+what they need.
 """
 
 import collections
@@ -58,6 +58,8 @@ class ImageInfo:
     avg_brightness: float
     timestamp: float
     exposure_time: float
+    moon: tuple = None         # (i, j, radius) in pixels, set by moon.detect_moons
+    moon_std_px: float = None  # rough error of the moon position, also set there
 
 
 def get_info_from_exif(img_path: Path):

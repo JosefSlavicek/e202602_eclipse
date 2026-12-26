@@ -46,6 +46,16 @@ def _correct(gray, exposure_time, dark_model, flat_model):
     return flat_model.apply_masked(gray - dark).astype(np.float32)
 
 
+def _light_path(lights_dir, ii):
+    return Path(lights_dir) / f"{ii.path.stem}.npz"
+
+
+def load_light(lights_dir, ii, name):
+    """One array of a prepared light: "corrected", "overburn" or "weight"."""
+    with np.load(_light_path(lights_dir, ii)) as arrays:
+        return arrays[name]
+
+
 def prepare_lights(image_infos, out_dir, dark_model, flat_model):
     """Save the three arrays of every light to `out_dir`, overwriting existing files."""
     out_dir = Path(out_dir)
@@ -54,7 +64,7 @@ def prepare_lights(image_infos, out_dir, dark_model, flat_model):
         rgb = decode_nef_rgb(ii.path)
         brightest = rgb.max(axis=2).astype(np.float32) / 65535.0
         np.savez(
-            out_dir / f"{ii.path.stem}.npz",
+            _light_path(out_dir, ii),
             corrected=_correct(rgb_to_gray(rgb), ii.exposure_time, dark_model, flat_model),
             overburn=_overburn_mask(brightest),
             weight=_merge_weight(brightest),

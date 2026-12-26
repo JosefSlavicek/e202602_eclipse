@@ -57,7 +57,7 @@ FLAT_FADE_START_FRAC = 0.75
 _BLUR_DTYPE = torch.float32
 
 
-def _cuda_device():
+def cuda_device():
     # No CPU fallback on purpose: it would be hopelessly slow, better to stop right away.
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required -- no GPU is visible to PyTorch.")
@@ -203,7 +203,7 @@ def fit_flat_model_from_stack(times, frames, dark_model=None):
     `times`: exposure time of each frame. `frames`: decoded (H, W) arrays, one brightness per
     pixel (mean of R, G, B), dark not subtracted yet; all are held in memory at once.
     `dark_model`: a DarkModel, or None to skip dark subtraction."""
-    device = _cuda_device()
+    device = cuda_device()
     frames = list(frames)
     n = len(frames)
     assert len(times) == n, (len(times), n, "times and frames length mismatch")

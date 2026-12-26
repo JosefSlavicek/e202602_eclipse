@@ -2,8 +2,8 @@
 """vA -- clean-room rebuild of the eclipse pipeline.
 
 For now this finds the lights/ frames and prints the per-exposure-time groups, fits the
-dark-current model from darks/ and the flat-field model from flats/, and saves the corrected
-lights. Later stages layer on top.
+dark-current model from darks/ and the flat-field model from flats/, saves the corrected
+lights, and finds the moon in them. Later stages layer on top.
 """
 
 import argparse
@@ -31,6 +31,7 @@ from eclipse_vA.inputs import (
 from eclipse_vA.darkcal import fit_dark_model, print_report
 from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
 from eclipse_vA.lightprep import prepare_lights
+from eclipse_vA.moon import detect_moons
 
 DEFAULT_NEF_DIR = Path("/home/slavik/e202602_eclipse/my_raws")
 # Intermediate files, about 40 GB. Every run overwrites them.
@@ -59,8 +60,11 @@ def main():
     flat_model = fit_flat_model(Path(args.nef_dir) / "flats", dark_model=dark_model)
     print_flat_report(flat_model)
 
-    prepare_lights(image_infos, WORKDIR / "lights", dark_model, flat_model)
-    print(f"Prepared lights saved in {WORKDIR / 'lights'}")
+    lights_dir = WORKDIR / "lights"
+    prepare_lights(image_infos, lights_dir, dark_model, flat_model)
+    print(f"Prepared lights saved in {lights_dir}")
+
+    detect_moons(exposure_groups, lights_dir)
 
 
 if __name__ == "__main__":
