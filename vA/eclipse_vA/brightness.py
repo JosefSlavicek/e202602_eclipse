@@ -8,6 +8,9 @@ usable part of a light ends.
 One number per light is enough, because each of these makes the whole light brighter or darker
 by the same factor, and the sensor is linear: twice the light gives twice the value.
 
+One thing is not corrected: near the start and end of totality the sky itself is brighter. That
+adds light instead of multiplying it, which shows mostly far from the sun.
+
   1. Merge all lights into one image, each divided by its gain. The gains start at 1.
   2. The new gain of a light is how much brighter it is than that image.
   3. Repeat until the gains stop changing. It takes several rounds, because each light is itself
