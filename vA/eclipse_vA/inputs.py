@@ -58,8 +58,9 @@ class ImageInfo:
     avg_brightness: float
     timestamp: float
     exposure_time: float
-    moon: tuple = None         # (i, j, radius) in pixels, set by moon.detect_moons
-    moon_std_px: float = None  # rough error of the moon position, also set there
+    moon: tuple = None   # (i, j, radius) in pixels, set by moon.detect_moons
+    shift: tuple = None  # (i, j) in pixels, moves the light onto the others, set by
+                         # register.register_lights
 
 
 def get_info_from_exif(img_path: Path):

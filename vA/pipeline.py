@@ -3,7 +3,7 @@
 
 For now this finds the lights/ frames and prints the per-exposure-time groups, fits the
 dark-current model from darks/ and the flat-field model from flats/, saves the corrected
-lights, and finds the moon in them. Later stages layer on top.
+lights, finds the moon in them, and aligns them. Later stages layer on top.
 """
 
 import argparse
@@ -32,6 +32,7 @@ from eclipse_vA.darkcal import fit_dark_model, print_report
 from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
 from eclipse_vA.lightprep import prepare_lights
 from eclipse_vA.moon import detect_moons
+from eclipse_vA.register import register_lights
 
 DEFAULT_NEF_DIR = Path("/home/slavik/e202602_eclipse/my_raws")
 # Intermediate files, about 40 GB. Every run overwrites them.
@@ -65,6 +66,7 @@ def main():
     print(f"Prepared lights saved in {lights_dir}")
 
     detect_moons(exposure_groups, lights_dir)
+    register_lights(exposure_groups, lights_dir)
 
 
 if __name__ == "__main__":

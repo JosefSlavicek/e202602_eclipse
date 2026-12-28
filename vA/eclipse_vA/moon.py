@@ -207,7 +207,7 @@ def _reject_bad_radii(exposure_groups):
 
 
 def _replace_rejected(exposure_groups):
-    """Fill in the rejected moons, and set `moon_std_px` on every ImageInfo."""
+    """Fill in the rejected moons."""
     image_infos = [ii for group in exposure_groups.values() for ii in group]
     found = [ii for ii in image_infos if ii.moon is not None]
 
@@ -239,15 +239,10 @@ def _replace_rejected(exposure_groups):
         for ii in exposure_groups[t]:
             if ii.moon is None:
                 ii.moon = (*on_path(ii), float(mean_radius))
-                ii.moon_std_px = path_std
-            else:
-                # The true radius is the same within an exposure time, so its scatter is pure
-                # measurement error. Distance from the path is not: the mount may have moved.
-                ii.moon_std_px = float(np.std(good_radii[t]))
 
 
 def detect_moons(exposure_groups, lights_dir):
-    """Set `moon` and `moon_std_px` on every ImageInfo."""
+    """Set `moon` on every ImageInfo."""
     device = cuda_device()
     rng = random.Random(SEED)
     image_infos = [ii for group in exposure_groups.values() for ii in group]

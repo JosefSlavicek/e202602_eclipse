@@ -1,178 +1,189 @@
-"""Align two lights: find the shift and rotation that put the corona of one onto the other.
+"""Align all lights: find the shift that puts the corona of each onto the corona of the others.
 
-  1. Clean both images, so that only the fine structure of the corona remains
-     (`clean_image`).
-  2. Try a grid of shifts and rotations and keep the best one. Repeat around it with
-     finer steps (`align_pair`).
+  1. Merge all lights, of all exposure times, into one image with the shifts known so far.
+     They start at 0.
+  2. Compare each light with that image. If a light is a little off, it is too bright on one
+     side of each corona streamer and too dark on the other. That tells how to correct its shift.
+  3. Repeat until the shifts stop changing: with better shifts, the merged image gets sharper.
 
-Both lights must have the same exposure time, because their brightness is compared directly.
-The mount follows the sun, so the corona usually moves by only a few pixels between lights, and
-the search starts from no shift and no rotation.
+A previous version did complex pairwise registration, but in the end it was no better than this
+simple approach. Another version also modeled rotation, but for our data that turned out not to
+be necessary: shifts alone are enough.
 
-A transform is (shift_i, shift_j, angle_deg): rotate the image by `angle_deg` around the image
-center (H / 2, W / 2), clockwise on the screen, then shift it by (shift_i, shift_j) pixels.
+For this to work, each light must start only a few pixels off, the mount has to follow the sun.
 
 Positions are (i, j) = (row, column).
 """
 
-import itertools
-import math
-
+import numpy as np
 import torch
 import torch.nn.functional as F
-from torchvision.transforms.functional import gaussian_blur
+import tqdm
 
-# Prominences are much brighter than the corona. Brightness is clipped at this quantile of the
-# brightest ring around the moon.
-CLIP_QUANTILE = 0.9
-# This many of the lowest frequencies around the moon are removed. That leaves only structures
-# narrower than about 360 / 16 = 22 degrees.
-N_LOW_FREQUENCIES = 16
-# The moon's radius, and its distance from the image border, must be larger than this.
-MIN_MARGIN_PX = 32
+from eclipse_vA.flatcal import cuda_device
+from eclipse_vA.lightprep import load_light
 
-# The moon moves over the corona by at most this fraction of its radius per second.
-MOON_DRIFT_PER_SEC = 0.001
-# The search runs in rounds with ever smaller steps, until they move pixels by less than this.
-MIN_STEP_PX = 0.1
-FIRST_ANGLE_STEP_DEG = 0.5
-# Each round tries these multiples of the step around the best, for both shifts and the angle.
-GRID = (-2, -1, 0, 1, 2)
-# Coarse steps would jump over the match of fine structure, so those rounds compare blurred
-# images. Rounds with steps below SHARP_STEP_PX compare sharp ones.
-SHARP_STEP_PX = 2
-MAX_BLUR_SIGMA = 8
-# Wider blurs are cut off at this width.
-MAX_BLUR_KERNEL_PX = 17
+# Only a square around the moon is used. This is half of its side, less if the image border is
+# closer. It has to contain the circle below, and some space for the blurs.
+HALF_SIDE_PX = 1100
+# Shifts are measured up to this distance from the average moon center, in moon radii.
+MAX_RADII = 3.3
+# Corona structures of about these sizes are compared: finer ones are mostly noise, coarser
+# ones say little about the shift.
+FINE_SIGMA_PX = 3.0
+COARSE_SIGMA_PX = 12.0
+# The merged image does not use pixels of a light that are this close to its moon's edge.
+MERGE_MOON_MARGIN_PX = 6.0
+# The same when a light is compared with the merged image.
+COMPARE_MOON_MARGIN_PX = 5.0
+# Blurs are unreliable next to masked pixels: at least this fraction of the coarse blur must come
+# from unmasked ones.
+MIN_UNMASKED = 0.98
+# Pixels where a light should be fainter than this (white is 1) are too noisy to compare.
+MIN_SIGNAL = 4e-4
+# A light with fewer good pixels than this cannot be measured.
+MIN_PIXELS = 5000
+# The shifts are final when none changes by more than this in a round.
+MAX_CHANGE_PX = 0.05
+MAX_ROUNDS = 10
 
 
-def _sample(img, i, j):
-    """Values of `img` at fractional positions (i, j), bilinear, 0 outside of the image."""
+def _move(img, shift):
+    """`img` moved by `shift`, bilinear, 0 where it comes from outside of the image."""
     H, W = img.shape
-    grid = torch.stack([2.0 * j / (W - 1) - 1.0, 2.0 * i / (H - 1) - 1.0], dim=-1)
-    return F.grid_sample(img[None, None], grid[None], mode="bilinear", padding_mode="zeros",
-                         align_corners=True)[0, 0]
-
-
-def _pixel_grid(H, W, device):
-    i = torch.arange(H, device=device, dtype=torch.float32).view(-1, 1)
-    j = torch.arange(W, device=device, dtype=torch.float32).view(1, -1)
-    return i, j
-
-
-def clean_image(img, moon, clip_level=None):
-    """Keep only the fine structure of the corona. Returns (cleaned, mask, clip_level).
-
-    `mask` is 1 where `cleaned` is valid: outside the moon, up to the largest full circle that
-    fits in the image. Lights that are compared must share the `clip_level`: pass None for the
-    first one, and what it returned for the others."""
-    H, W = img.shape
-    center_i, center_j, r_min = moon
-    r_max = min(center_i, H - center_i, center_j, W - center_j)
-    assert MIN_MARGIN_PX < r_min < r_max - MIN_MARGIN_PX, "bad moon, or too close to the border"
-
-    # Unwrap the corona: a row is a circle around the moon, the first one is the largest.
-    n_r = int(r_max - r_min + 1)
-    n_theta = int(2 * math.pi * r_max)
-    row, col = _pixel_grid(n_r, n_theta, img.device)
-    r = r_max - row * (r_max - r_min) / (n_r - 1)
-    theta = 2 * math.pi * col / (n_theta - 1)
-    polar = _sample(img, center_i + r * torch.sin(theta), center_j + r * torch.cos(theta))
-
-    if clip_level is None:
-        brightest = polar[polar.sum(dim=1).argmax()]
-        clip_level = brightest[brightest > 0].quantile(CLIP_QUANTILE)
-    polar = polar.clamp(max=clip_level)
-
-    # Remove what changes slowly around the moon.
-    spectrum = torch.fft.rfft(polar, dim=1)
-    spectrum[:, :N_LOW_FREQUENCIES] = 0.0
-    polar = torch.fft.irfft(spectrum, n=n_theta, dim=1)
-
-    # Wrap it back.
-    i, j = _pixel_grid(H, W, img.device)
-    r = torch.sqrt((i - center_i) ** 2 + (j - center_j) ** 2)
-    theta = torch.atan2(i - center_i, j - center_j)
-    theta = torch.where(theta < 0, theta + 2 * math.pi, theta)
-    row = (r_max - r) * (n_r - 1) / (r_max - r_min)
-    col = theta / (2 * math.pi) * (n_theta - 1)
-    mask = ((r > r_min) & (r <= r_max)).float()
-    return _sample(polar, row, col) * mask, mask, clip_level
-
-
-def warp(img, transform):
-    """Apply a transform to an image."""
-    H, W = img.shape
-    shift_i, shift_j, angle_deg = transform
-    angle = torch.tensor(math.radians(angle_deg), device=img.device, dtype=torch.float32)
-    cos, sin = torch.cos(angle), torch.sin(angle)
-    # Go backwards: where in `img` does each pixel of the result come from?
-    i, j = _pixel_grid(H, W, img.device)
-    di = i - H / 2 - shift_i
-    dj = j - W / 2 - shift_j
-    return _sample(img, di * cos - dj * sin + H / 2, di * sin + dj * cos + W / 2)
+    i = torch.arange(H, device=img.device, dtype=torch.float32) - float(shift[0])
+    j = torch.arange(W, device=img.device, dtype=torch.float32) - float(shift[1])
+    # grid_sample wants (j, i), scaled to -1 .. 1.
+    i, j = torch.meshgrid(2.0 * i / (H - 1) - 1.0, 2.0 * j / (W - 1) - 1.0, indexing="ij")
+    return F.grid_sample(img[None, None], torch.stack([j, i], dim=-1)[None], mode="bilinear",
+                         padding_mode="zeros", align_corners=True)[0, 0]
 
 
 def _blur(img, sigma):
-    if sigma == 0:
-        return img
-    return gaussian_blur(img[None, None], kernel_size=min(MAX_BLUR_KERNEL_PX, 4 * sigma + 1),
-                         sigma=float(sigma))[0, 0]
+    n = int(3.5 * sigma) + 1
+    x = torch.arange(-n, n + 1, device=img.device, dtype=img.dtype)
+    kernel = torch.exp(-0.5 * (x / sigma) ** 2)
+    kernel = kernel / kernel.sum()
+    padded = F.pad(img[None, None], (n, n, n, n), mode="replicate")
+    return F.conv2d(F.conv2d(padded, kernel.view(1, 1, 1, -1)), kernel.view(1, 1, -1, 1))[0, 0]
 
 
-def _max_shift(ii_a, ii_b):
-    """How far the first round of `align_pair` searches, in pixels.
+def _structures(img, mask):
+    """Keep only structures between FINE_SIGMA_PX and COARSE_SIGMA_PX, ignoring masked pixels."""
+    def smooth(sigma):
+        return _blur(img * mask, sigma) / _blur(mask, sigma).clamp(min=1e-3)
 
-    Generous on purpose: the corona usually moves much less."""
-    radius = (ii_a.moon[2] + ii_b.moon[2]) / 2.0
-    drift = abs(ii_b.timestamp - ii_a.timestamp) * (MOON_DRIFT_PER_SEC * radius)
-    return 2.0 * (5.0 * (ii_a.moon_std_px + ii_b.moon_std_px) + drift + 3.0)
-
-
-def _difference(img_a, img_b, mask):
-    return ((torch.abs(img_a - img_b) * mask).sum() / (mask.sum() + 1e-9)).item()
+    return smooth(FINE_SIGMA_PX) - smooth(COARSE_SIGMA_PX)
 
 
-def align_pair(target, target_mask, source, source_mask, max_shift):
-    """The transform that puts `source` onto `target`; both come from `clean_image`.
+def _distance_from(center, size, device):
+    """Distance of each pixel of the square from `center`."""
+    x = torch.arange(size, device=device, dtype=torch.float32)
+    return torch.hypot(x.view(-1, 1) - float(center[0]), x.view(1, -1) - float(center[1]))
 
-    The first round tries shifts up to `max_shift` pixels."""
-    px_per_degree = max(target.shape) * (math.pi / 180.0)      # more than any pixel moves
-    shift_step = max_shift / GRID[-1]
-    angle_step_deg = FIRST_ANGLE_STEP_DEG
-    best, best_img, best_mask = (0.0, 0.0, 0.0), None, None
-    while True:
-        angle_step_px = angle_step_deg * px_per_degree
-        search_shift = shift_step >= MIN_STEP_PX
-        search_angle = angle_step_px >= MIN_STEP_PX
-        if not (search_shift or search_angle):
-            return best
 
-        step_px = max(angle_step_px, shift_step)
-        sigma = 0 if step_px < SHARP_STEP_PX else math.ceil(min(MAX_BLUR_SIGMA, step_px))
-        blurred_target = _blur(target, sigma)
+class _Light:
+    """One light, cut to the square that all lights share."""
 
-        shifts_i = [best[0] + shift_step * k for k in GRID] if search_shift else [best[0]]
-        shifts_j = [best[1] + shift_step * k for k in GRID] if search_shift else [best[1]]
-        angles_deg = [best[2] + angle_step_deg * k for k in GRID] if search_angle else [best[2]]
-        for candidate in itertools.product(shifts_i, shifts_j, angles_deg):
-            img = _blur(warp(source, candidate), sigma)
-            mask = warp(source_mask, candidate)
-            if best_img is not None:
-                # Compare both on the same pixels. `best_img` keeps the blur of the round
-                # that found it.
-                common = target_mask * best_mask * mask
-                if (_difference(blurred_target, best_img, common)
-                        < _difference(blurred_target, img, common)):
-                    continue
-            best, best_img, best_mask = candidate, img, mask
+    def __init__(self, lights_dir, ii, corner, size):
+        square = np.s_[corner[0]:corner[0] + size, corner[1]:corner[1] + size]
 
-        # Halve the steps, but not where the best is at the edge of the grid: the true one may be
-        # outside, so the next round searches around it with the same step.
-        shift_at_edge = (best[0] in (shifts_i[0], shifts_i[-1])
-                         or best[1] in (shifts_j[0], shifts_j[-1]))
-        angle_at_edge = best[2] in (angles_deg[0], angles_deg[-1])
-        if search_shift and not shift_at_edge:
-            shift_step /= 2.0
-        if search_angle and not angle_at_edge:
-            angle_step_deg /= 2.0
+        def load(name):
+            return torch.from_numpy(load_light(lights_dir, ii, name)[square].copy())
+
+        self.name = ii.path.name
+        self.exposure_time = ii.exposure_time
+        self.brightness = load("corrected") / ii.exposure_time      # per second
+        self.usable = (~load("overburn")).float()
+        self.weight = load("weight")
+        self.moon = np.subtract(ii.moon[:2], corner)
+
+    def moved(self, shift, moon_radius, device):
+        """(brightness, usable, weight, distance from the moon's edge), moved by `shift`."""
+        brightness, usable, weight = (
+            _move(x.to(device), shift) for x in (self.brightness, self.usable, self.weight))
+        distance = _distance_from(self.moon + shift, len(brightness), device) - moon_radius
+        # After interpolation, 1 means that all pixels it came from were usable.
+        return brightness, usable > 0.999, weight, distance
+
+
+def _merge(lights, shifts, moon_radius, device):
+    """The merged brightness, and a mask of where it is known."""
+    total = weights = 0.0
+    for light, shift in zip(lights, shifts):
+        brightness, usable, weight, distance = light.moved(shift, moon_radius, device)
+        weight = (weight * (usable & (distance > MERGE_MOON_MARGIN_PX))).double()
+        weight = weight * light.exposure_time       # longer exposures are less noisy
+        total = total + weight * brightness
+        weights = weights + weight
+    return (total / weights.clamp(min=1e-12)).float().clamp(min=1e-6), weights > 0
+
+
+def _shift_error(light, shift, merged, known, near, moon_radius, device):
+    """How far the light, moved by `shift`, still is from the merged image: (i, j) in pixels.
+
+    `near` marks the pixels within MAX_RADII."""
+    brightness, usable, _, distance = light.moved(shift, moon_radius, device)
+    signal = merged * light.exposure_time       # what the light should have got
+    # Pixels that may be used at all; `good` below are those used for the fit.
+    mask = (usable & known & (distance > COMPARE_MOON_MARGIN_PX) & (signal > MIN_SIGNAL)).float()
+
+    # How much brighter the light is than the merged image, as a fraction of it.
+    excess = torch.where(mask > 0, brightness / merged - 1, 0.0).clamp(-3, 3)
+    excess = _structures(excess, mask).double()
+    # If the light is off by a small (ei, ej), its brightness changes by minus (ei, ej) times the
+    # slope of the image. As a fraction of the brightness, that is the slope of its logarithm.
+    slope_i, slope_j = torch.gradient(_structures(torch.log(merged), mask))
+    effects = -torch.stack([slope_i, slope_j], dim=-1).double()
+
+    good = (mask > 0) & near & (_blur(mask, COARSE_SIGMA_PX) > MIN_UNMASKED)
+    if int(good.sum()) < MIN_PIXELS:
+        print(f"register: cannot measure the shift of {light.name}, too few good pixels")
+        return np.zeros(2)
+    effects, excess, signal = effects[good], excess[good], signal[good].double()
+
+    # Least squares for excess = effects @ error. Brighter pixels have less relative noise.
+    weight = signal
+    for _ in range(4):
+        A = torch.einsum("n,nk,nl->kl", weight, effects, effects)
+        b = torch.einsum("n,nk,n->k", weight, effects, excess)
+        error = torch.linalg.solve(A, b)
+        # Next time without the pixels that fit badly.
+        misfit = (excess - effects @ error).abs()
+        weight = signal * (misfit < 3 * misfit.median())
+    return error.cpu().numpy()
+
+
+def register_lights(exposure_groups, lights_dir):
+    """Set `shift` on every ImageInfo."""
+    device = cuda_device()
+    image_infos = [ii for t in sorted(exposure_groups) for ii in exposure_groups[t]]
+    moon_radius = float(np.median([ii.moon[2] for ii in image_infos]))
+    center = np.mean([ii.moon[:2] for ii in image_infos], axis=0)
+    to_border = min(*center, image_infos[0].height - center[0], image_infos[0].width - center[1])
+    half = int(min(HALF_SIDE_PX, to_border - 1))
+    corner = center.astype(int) - half
+
+    lights = [_Light(lights_dir, ii, corner, 2 * half)
+              for ii in tqdm.tqdm(image_infos, desc="load lights")]
+    near = _distance_from(center - corner, 2 * half, device) < MAX_RADII * moon_radius
+
+    shifts = np.zeros((len(lights), 2))
+    for n in range(1, MAX_ROUNDS + 1):
+        merged, known = _merge(lights, shifts, moon_radius, device)
+        errors = np.array([
+            _shift_error(light, shift, merged, known, near, moon_radius, device)
+            for light, shift in zip(tqdm.tqdm(lights, desc=f"register, round {n}"), shifts)])
+        new_shifts = shifts - errors
+        # Only shifts relative to each other matter: keep their mean at 0.
+        new_shifts -= new_shifts.mean(axis=0)
+        change = np.abs(new_shifts - shifts).max()
+        shifts = new_shifts
+        print(f"register: round {n}, largest change {change:.2f} px")
+        if change < MAX_CHANGE_PX:
+            break
+    else:
+        raise RuntimeError(f"the shifts still change after {MAX_ROUNDS} rounds")
+
+    for ii, shift in zip(image_infos, shifts):
+        ii.shift = (float(shift[0]), float(shift[1]))

@@ -24,8 +24,8 @@
 
 **Where it stands:** `python vA/pipeline.py` scans `lights/` (EXIF, brightness, exposure
 groups), fits the dark-current model from `darks/` and the flat-field model from `flats/`,
-saves every light corrected, with its overburn mask and merge weight, and finds the moon in
-each. No registration, stacking or outputs yet.
+saves every light corrected, with its overburn mask and merge weight, finds the moon in each,
+and aligns all lights by their corona. No calibration, stacking or outputs yet.
 
 **What v9 does, in brief (the target behavior):** decode NEF raws, calibrate + dark/flat
 correct, register cross-exposure, merge on one physical brightness scale with the moon
