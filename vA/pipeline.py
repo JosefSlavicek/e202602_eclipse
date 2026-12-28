@@ -3,7 +3,8 @@
 
 For now this finds the lights/ frames and prints the per-exposure-time groups, fits the
 dark-current model from darks/ and the flat-field model from flats/, saves the corrected
-lights, finds the moon in them, and aligns them. Later stages layer on top.
+lights, finds the moon in them, aligns them, and measures how bright each is compared with the
+others. Later stages layer on top.
 """
 
 import argparse
@@ -28,6 +29,7 @@ from eclipse_vA.inputs import (
     group_by_exposure,
     print_exposure_groups,
 )
+from eclipse_vA.brightness import measure_gains
 from eclipse_vA.darkcal import fit_dark_model, print_report
 from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
 from eclipse_vA.lightprep import prepare_lights
@@ -67,6 +69,7 @@ def main():
 
     detect_moons(exposure_groups, lights_dir)
     register_lights(exposure_groups, lights_dir)
+    measure_gains(exposure_groups, lights_dir)
 
 
 if __name__ == "__main__":

@@ -61,6 +61,8 @@ class ImageInfo:
     moon: tuple = None   # (i, j, radius) in pixels, set by moon.detect_moons
     shift: tuple = None  # (i, j) in pixels, moves the light onto the others, set by
                          # register.register_lights
+    gain: float = None   # brightness compared with the other lights, NaN if it could not be
+                         # measured, set by brightness.measure_gains
 
 
 def get_info_from_exif(img_path: Path):
