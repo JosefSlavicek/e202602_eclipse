@@ -22,10 +22,10 @@ import torch
 import tqdm
 
 from eclipse_vA.flatcal import cuda_device
-from eclipse_vA.squares import load_squares, merge
+from eclipse_vA.squares import load_squares, merge_squares
 
 # Pixels on the moon, or this close to its edge, are not measured: the dark moon blurs into them.
-# This is stricter than in squares.merge, which needs the corona close to the moon.
+# This is stricter than in squares.merge_squares, which needs the corona close to the moon.
 MOON_MARGIN_PX = 12.0
 # A light is measured where it should be between these values (white is 1): darker pixels are too
 # noisy, brighter ones may be close to saturation.
@@ -65,7 +65,7 @@ def measure_gains(exposure_groups, lights_dir):
 
     gains = np.ones(len(lights))
     for n in range(1, MAX_ROUNDS + 1):
-        merged, known = merge(lights, shifts, gains, device)
+        merged, known = merge_squares(lights, shifts, gains, device)
         new_gains = np.array([
             _measure_gain(light, shift, merged, known, device)
             for light, shift in zip(tqdm.tqdm(lights, desc=f"gains, round {n}"), shifts)])

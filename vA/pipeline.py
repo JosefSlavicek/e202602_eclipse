@@ -3,13 +3,16 @@
 
 For now this finds the lights/ frames and prints the per-exposure-time groups, fits the
 dark-current model from darks/ and the flat-field model from flats/, saves the corrected
-lights, finds the moon in them, aligns them, and measures how bright each is compared with the
-others. Later stages layer on top.
+lights, finds the moon in them, aligns them, measures how bright each is compared with the
+others, measures the moon's edge exactly, and merges the lights into one image. Later stages
+layer on top.
 """
 
 import argparse
 import sys
 from pathlib import Path
+
+import numpy as np
 
 
 def _find_package_root() -> Path:
@@ -33,7 +36,9 @@ from eclipse_vA.brightness import measure_gains
 from eclipse_vA.darkcal import fit_dark_model, print_report
 from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
 from eclipse_vA.lightprep import prepare_lights
+from eclipse_vA.merge import merge_lights
 from eclipse_vA.moon import detect_moons
+from eclipse_vA.moon_edge import measure_dimming, refine_moons
 from eclipse_vA.register import register_lights
 
 DEFAULT_NEF_DIR = Path("/home/slavik/e202602_eclipse/my_raws")
@@ -70,6 +75,14 @@ def main():
     detect_moons(exposure_groups, lights_dir)
     register_lights(exposure_groups, lights_dir)
     measure_gains(exposure_groups, lights_dir)
+
+    # Leave out the lights whose gain could not be measured: they have too few good pixels.
+    image_infos = [ii for ii in image_infos if not np.isnan(ii.gain)]
+    refine_moons(image_infos, lights_dir)
+    edge_brightness_profile = measure_dimming(image_infos, lights_dir)
+    merged = merge_lights(image_infos, lights_dir, edge_brightness_profile)
+    np.save(WORKDIR / "merged.npy", merged)
+    print(f"Merged image saved in {WORKDIR / 'merged.npy'}")
 
 
 if __name__ == "__main__":

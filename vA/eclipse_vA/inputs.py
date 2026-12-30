@@ -58,7 +58,8 @@ class ImageInfo:
     avg_brightness: float
     timestamp: float
     exposure_time: float
-    moon: tuple = None   # (i, j, radius) in pixels, set by moon.detect_moons
+    moon: tuple = None   # (i, j, radius) in pixels, set by moon.detect_moons, made exact by
+                         # moon_edge.refine_moons
     shift: tuple = None  # (i, j) in pixels, moves the light onto the others, set by
                          # register.register_lights
     gain: float = None   # brightness compared with the other lights, NaN if it could not be

@@ -25,8 +25,9 @@
 **Where it stands:** `python vA/pipeline.py` scans `lights/` (EXIF, brightness, exposure
 groups), fits the dark-current model from `darks/` and the flat-field model from `flats/`,
 saves every light corrected, with its overburn mask and merge weight, finds the moon in each,
-aligns all lights by their corona, and measures how bright each light is compared with the
-others. No stacking or outputs yet.
+aligns all lights by their corona, measures how bright each light is compared with the others,
+measures the moon's edge exactly, and merges the lights into one image, saved as `merged.npy`:
+brightness per second, not yet processed for viewing.
 
 **What v9 does, in brief (the target behavior):** decode NEF raws, calibrate + dark/flat
 correct, register cross-exposure, merge on one physical brightness scale with the moon

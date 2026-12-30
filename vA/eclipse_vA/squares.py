@@ -1,6 +1,7 @@
 """Cut all lights to the same square around the average moon, and merge them into one image.
 
-Shared by register.py and brightness.py, which both compare each light with the merged image.
+Shared by register.py, brightness.py and moon_edge.py, which all compare each light with the
+merged image. The final image is made in merge.py.
 
 Positions are (i, j) = (row, column).
 """
@@ -15,11 +16,12 @@ from eclipse_vA.lightprep import load_light
 # Half of the side of the square, less if the image border is closer. It should hold
 # the MAX_RADII circle of register.py, and some space for its blurs.
 HALF_SIDE_PX = 1100
-# The merged image does not use pixels of a light on its moon, or this close to its edge.
+# Unless told otherwise, merge_squares() does not use pixels of a light on its moon, or this
+# close to its edge.
 MERGE_MOON_MARGIN_PX = 6.0
 
 
-def _move(img, shift):
+def move(img, shift):
     """`img` moved by `shift`, bilinear, 0 where it comes from outside of the image."""
     H, W = img.shape
     i = torch.arange(H, device=img.device, dtype=torch.float32) - float(shift[0])
@@ -30,10 +32,11 @@ def _move(img, shift):
                          padding_mode="zeros", align_corners=True)[0, 0]
 
 
-def distance_from(center, size, device):
-    """Distance of each pixel of the square from `center`."""
-    x = torch.arange(size, device=device, dtype=torch.float32)
-    return torch.hypot(x.view(-1, 1) - float(center[0]), x.view(1, -1) - float(center[1]))
+def distance_from(center, shape, device):
+    """Distance of each pixel of an image of this shape from `center`."""
+    i = torch.arange(shape[0], device=device, dtype=torch.float32).view(-1, 1)
+    j = torch.arange(shape[1], device=device, dtype=torch.float32).view(1, -1)
+    return torch.hypot(i - float(center[0]), j - float(center[1]))
 
 
 class LightSquare:
@@ -58,8 +61,8 @@ class LightSquare:
 
         The distance is negative on the moon."""
         brightness, usable, weight = (
-            _move(x.to(device), shift) for x in (self.brightness, self.usable, self.weight))
-        distance = distance_from(self.moon + shift, len(brightness), device) - self.moon_radius
+            move(x.to(device), shift) for x in (self.brightness, self.usable, self.weight))
+        distance = distance_from(self.moon + shift, brightness.shape, device) - self.moon_radius
         # After interpolation, 1 means that all pixels it came from were usable.
         return brightness, usable > 0.999, weight, distance
 
@@ -75,7 +78,7 @@ def load_squares(image_infos, lights_dir):
             for ii in tqdm.tqdm(image_infos, desc="load lights")]
 
 
-def merge(lights, shifts, gains, device):
+def merge_squares(lights, shifts, gains, device, moon_margin=MERGE_MOON_MARGIN_PX):
     """The merged brightness per second, and a mask of where it is known.
 
     Each light is moved by its shift and divided by its gain. Lights with gain NaN are left out.
@@ -85,7 +88,7 @@ def merge(lights, shifts, gains, device):
         if np.isnan(gain):
             continue
         brightness, usable, weight, distance = light.moved(shift, device)
-        weight = (weight * (usable & (distance > MERGE_MOON_MARGIN_PX))).double()
+        weight = (weight * (usable & (distance > moon_margin))).double()
         weight = weight * light.exposure_time       # longer exposures are less noisy
         total = total + weight * (brightness / float(gain))
         total_weight = total_weight + weight

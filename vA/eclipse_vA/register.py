@@ -21,7 +21,7 @@ import torch.nn.functional as F
 import tqdm
 
 from eclipse_vA.flatcal import cuda_device
-from eclipse_vA.squares import distance_from, load_squares, merge
+from eclipse_vA.squares import distance_from, load_squares, merge_squares
 
 # Shifts are measured up to this distance from the average moon center, in moon radii.
 MAX_RADII = 3.3
@@ -101,13 +101,13 @@ def register_lights(exposure_groups, lights_dir):
     image_infos = [ii for t in sorted(exposure_groups) for ii in exposure_groups[t]]
     lights = load_squares(image_infos, lights_dir)
     center = np.mean([light.moon for light in lights], axis=0)
-    near = distance_from(center, len(lights[0].brightness), device) < (
+    near = distance_from(center, lights[0].brightness.shape, device) < (
         MAX_RADII * lights[0].moon_radius)
 
     shifts = np.zeros((len(lights), 2))
     for n in range(1, MAX_ROUNDS + 1):
         # The gains are not known yet. They hardly matter here: only structures are compared.
-        merged, known = merge(lights, shifts, np.ones(len(lights)), device)
+        merged, known = merge_squares(lights, shifts, np.ones(len(lights)), device)
         errors = np.array([
             _shift_error(light, shift, merged, known, near, device)
             for light, shift in zip(tqdm.tqdm(lights, desc=f"register, round {n}"), shifts)])
