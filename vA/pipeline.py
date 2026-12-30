@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""vA -- clean-room rebuild of the eclipse pipeline.
+"""vA -- clean-room rebuild of the eclipse pipeline: from the raw photos to the finished pictures.
 
-For now this finds the lights/ frames and prints the per-exposure-time groups, fits the
-dark-current model from darks/ and the flat-field model from flats/, saves the corrected
-lights, finds the moon in them, aligns them, measures how bright each is compared with the
-others, measures the moon's edge exactly, merges the lights into one image, turns that into a
-gray image that shows the whole corona, and sharpens it. Later stages layer on top.
+It fits the dark-current model from darks/ and the flat-field model from flats/, saves the
+corrected lights, finds the moon in them, aligns them, measures how bright each is compared with
+the others, measures the moon's edge exactly, and merges the lights into one image. That becomes a
+gray image that shows the whole corona, which is sharpened. Last, the lights are merged once more
+in color, and the sharpened image gets these colors, in several looks.
 """
 
 import argparse
@@ -34,11 +34,13 @@ from eclipse_vA.inputs import (
     print_exposure_groups,
 )
 from eclipse_vA.brightness import measure_gains
+from eclipse_vA.color import merge_colors
 from eclipse_vA.darkcal import fit_dark_model, print_report
 from eclipse_vA.evening import moon_rings
 from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
 from eclipse_vA.gray import make_gray
 from eclipse_vA.lightprep import prepare_lights
+from eclipse_vA.looks import make_looks
 from eclipse_vA.merge import NO_DATA, merge_lights
 from eclipse_vA.moon import detect_moons
 from eclipse_vA.moon_edge import measure_dimming, refine_moons
@@ -51,8 +53,8 @@ WORKDIR = Path("/home/slavik/tmp/eclipse_vA_run")
 
 
 def _save_png(img, path):
-    """Save an (H, W) array with values 0 .. 1."""
-    Image.fromarray((img * 255).astype(np.uint8)).save(path)
+    """Save an (H, W) or (H, W, 3) array with values 0 .. 1."""
+    Image.fromarray((img * 255).round().astype(np.uint8)).save(path)
     print(f"Image saved in {path}")
 
 
@@ -99,6 +101,11 @@ def main():
     _save_png(gray, WORKDIR / "gray.png")
     sharpened = sharpen(corona, prominences, merged == NO_DATA, rings)      # about 25 minutes
     _save_png(sharpened, WORKDIR / "sharpened.png")
+
+    colors = merge_colors(image_infos, lights_dir, args.nef_dir / "darks", edge_brightness_profile)
+    looks = make_looks(sharpened, colors, merged, rings, image_infos[0].path)
+    for name, img in looks.items():
+        _save_png(img, WORKDIR / f"{name}.png")
 
 
 if __name__ == "__main__":

@@ -28,7 +28,9 @@ saves every light corrected, with its overburn mask and merge weight, finds the 
 aligns all lights by their corona, measures how bright each light is compared with the others,
 measures the moon's edge exactly, and merges the lights into one image, saved as `merged.npy`:
 brightness per second. Then it evens out the brightness, so that the whole corona is visible, and
-saves that as `gray.png`. Last, it sharpens the fine structures: `sharpened.png`. No colors yet.
+saves that as `gray.png`. Then it sharpens the fine structures: `sharpened.png`. Last, it merges
+the lights once more in color, and saves the finished pictures: `daylight.png`, and
+`dusk_glow_soft.png`, `dusk_glow_medium.png` and `dusk_glow_strong.png`.
 
 **What v9 does, in brief (the target behavior):** decode NEF raws, calibrate + dark/flat
 correct, register cross-exposure, merge on one physical brightness scale with the moon
