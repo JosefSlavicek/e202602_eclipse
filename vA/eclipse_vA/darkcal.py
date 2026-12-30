@@ -25,8 +25,8 @@ MIN_DARK_FRAMES = 3
 class DarkModel:
     """Everything the correction step needs. Plain numpy, picklable."""
 
-    bias: np.ndarray          # (H, W) float32, signal at t = 0
-    rate: np.ndarray          # (H, W) float32, signal per second
+    bias: np.ndarray          # (H, W) or (H, W, 3) float32, signal at t = 0
+    rate: np.ndarray          # the same shape, signal per second
     exposures: np.ndarray     # (n_exposures,) distinct reported exposure times used
     n_frames: int
     residual_rms: float       # rms of (measured - bias - rate*t) over all fitted frames
@@ -35,7 +35,8 @@ class DarkModel:
 def fit_dark_model_from_stack(times, frames):
     """OLS `bias + rate * t` per pixel, streamed implementation to save memory.
 
-    `times`: reported exposure times, one per frame. `frames`: iterable of (H, W) arrays.
+    `times`: reported exposure times, one per frame. `frames`: iterable of arrays, all of
+    the same shape: (H, W), or (H, W, 3) for colors.
     """
     times = np.asarray(times, dtype=np.float64)
     n = times.shape[0]
@@ -72,8 +73,10 @@ def fit_dark_model_from_stack(times, frames):
     return bias.astype(np.float32), rate.astype(np.float32), rms
 
 
-def fit_dark_model(dark_dir):
-    """Decode every dark NEF in `dark_dir` and fit the per-pixel bias/rate model."""
+def fit_dark_model(dark_dir, decode=decode_nef_linear):
+    """Decode every dark NEF in `dark_dir` and fit the per-pixel bias/rate model.
+
+    `decode` turns the path of a NEF into an array. The model gets the shape of this array."""
     files = enumerate_frames(Path(dark_dir))
     assert files, f"no dark NEFs found in {dark_dir}"
 
@@ -82,7 +85,7 @@ def fit_dark_model(dark_dir):
 
     def _decoded_frames():
         for f in tqdm.tqdm(files, desc="dark decode"):
-            yield decode_nef_linear(f)
+            yield decode(f)
 
     bias, rate, rms = fit_dark_model_from_stack(times, _decoded_frames())
     exposures = np.asarray(sorted(set(np.round(times, 9))), dtype=np.float64)

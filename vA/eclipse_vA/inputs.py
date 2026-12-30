@@ -28,13 +28,14 @@ def enumerate_frames(folder):
     return sorted(list(folder.glob("*.NEF")) + list(folder.glob("*.nef")))
 
 
-def decode_nef_rgb(path):
+def decode_nef_rgb(path, color_space=rawpy.ColorSpace.sRGB):
     """Decode a .NEF to a linear (H, W, 3) uint16 array via rawpy."""
     with rawpy.imread(str(path)) as raw:
         # user_flip=0: never rotate, so that a pixel is the same sensor spot in every frame.
         return raw.postprocess(
             gamma=(1, 1), no_auto_bright=True, output_bps=16,
             user_wb=[1.0, 1.0, 1.0, 1.0], user_flip=0,
+            output_color=color_space,
         )
 
 
