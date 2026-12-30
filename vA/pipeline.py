@@ -4,8 +4,8 @@
 For now this finds the lights/ frames and prints the per-exposure-time groups, fits the
 dark-current model from darks/ and the flat-field model from flats/, saves the corrected
 lights, finds the moon in them, aligns them, measures how bright each is compared with the
-others, measures the moon's edge exactly, and merges the lights into one image. Later stages
-layer on top.
+others, measures the moon's edge exactly, merges the lights into one image, and turns that into
+a gray image that shows the whole corona. Later stages layer on top.
 """
 
 import argparse
@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 
 def _find_package_root() -> Path:
@@ -35,6 +36,7 @@ from eclipse_vA.inputs import (
 from eclipse_vA.brightness import measure_gains
 from eclipse_vA.darkcal import fit_dark_model, print_report
 from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
+from eclipse_vA.gray import make_gray
 from eclipse_vA.lightprep import prepare_lights
 from eclipse_vA.merge import merge_lights
 from eclipse_vA.moon import detect_moons
@@ -83,6 +85,11 @@ def main():
     merged = merge_lights(image_infos, lights_dir, edge_brightness_profile)
     np.save(WORKDIR / "merged.npy", merged)
     print(f"Merged image saved in {WORKDIR / 'merged.npy'}")
+
+    # The sharpening will need the corona and the prominences separately.
+    gray, _corona, _prominences = make_gray(merged, image_infos)
+    Image.fromarray((gray * 255).astype(np.uint8)).save(WORKDIR / "gray.png")
+    print(f"Gray image saved in {WORKDIR / 'gray.png'}")
 
 
 if __name__ == "__main__":

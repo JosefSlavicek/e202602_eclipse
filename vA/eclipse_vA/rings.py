@@ -157,14 +157,15 @@ class Rings:
         return lambda rr: (profile(np.minimum(rr, end))
                            + slope * np.log(np.maximum(rr, end) / end))
 
-    def quantile(self, img, q):
-        """A quantile of the pixels of each ring, for rings 1 px wide.
+    def quantile(self, img, q, width=1.0):
+        """A quantile of the pixels of each ring.
 
         img:      (H, W) float32 tensor
         q:        float, 0 .. 1
+        width:    float, of the rings in pixels
         returns:  (n_rings,) float64 array, the radii, and (n_rings,) float32 array, the quantiles
         """
-        ring = self.distance[self.measured].long()
+        ring = (self.distance[self.measured] / width).long()
         values, order = img[self.measured].sort()
         # Sort by ring, and keep the values sorted inside of each ring.
         ring, by_ring = ring[order].sort(stable=True)
@@ -172,10 +173,10 @@ class Rings:
         count = torch.bincount(ring)
         start = torch.cumsum(count, dim=0) - count
         # Leave out the innermost ring if its middle is not measured.
-        first = math.ceil(self.radius + MARGIN_PX - 0.5)
+        first = math.ceil((self.radius + MARGIN_PX) / width - 0.5)
         r = torch.arange(first, len(count), device=img.device)
         n = start[r] + (q * (count[r] - 1).float()).round().long()
-        return r.cpu().numpy() + 0.5, values[n].cpu().numpy()
+        return (r.cpu().numpy() + 0.5) * width, values[n].cpu().numpy()
 
     def median_profile(self, img):
         """The median of each ring, smoothed.

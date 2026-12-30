@@ -53,12 +53,12 @@ FILL_MARGIN_PX = 2.5
 SIGNAL_SIGMA = 0.04
 
 
-def _moon_disk(merged, image_infos):
-    """The disk around the average moon that covers all pixels without data.
+def moon_rings(merged, image_infos):
+    """The rings around the smallest disk that covers all pixels without data.
 
     merged:       (H, W) float32 array, brightness, NO_DATA where unknown
-    image_infos:  list of ImageInfo, the merged lights
-    returns:      center (i, j) and radius, floats in pixels
+    image_infos:  list of ImageInfo, the merged lights; the center is their average moon
+    returns:      Rings
     """
     center = np.mean([np.add(ii.moon[:2], ii.shift) for ii in image_infos], axis=0) - BORDER_PX
     i, j = np.nonzero(merged == NO_DATA)
@@ -66,7 +66,7 @@ def _moon_disk(merged, image_infos):
     radius = float(np.hypot(i - center[0], j - center[1]).max()) + 1e-3
     if radius > image_infos[0].moon[2] + MAX_BEYOND_EDGE_PX:
         raise RuntimeError(f"pixels up to {radius:.0f} px from the moon's center have no data")
-    return (float(center[0]), float(center[1])), radius
+    return Rings(merged.shape, (float(center[0]), float(center[1])), radius, cuda_device())
 
 
 def _glow_directions(img, rings):
@@ -126,7 +126,7 @@ def _subtract_glow(img, rings, log_median):
     return torch.log(floor * F.softplus(corona / floor).clamp(min=1e-3))
 
 
-def _fill_corona(log_img, prominences, rings):
+def fill_corona(log_img, prominences, rings):
     """Step 2: continue the corona behind the prominences and into the moon.
 
     log_img:      (H, W) float32 tensor, ln(brightness)
@@ -163,11 +163,11 @@ def _signal_fraction(log_median, log_corona, rings):
     return torch.exp(rings.to_image(smooth_profile(r, log_fraction, SIGNAL_SIGMA))).clamp(max=1.0)
 
 
-def even_out(merged, image_infos):
+def even_out(merged, rings):
     """All three steps.
 
-    merged:       (H, W) float32 array, brightness, NO_DATA where unknown
-    image_infos:  list of ImageInfo, the merged lights
+    merged:  (H, W) float32 array, brightness, NO_DATA where unknown
+    rings:   Rings
     returns:
       evened_corona    (H, W) float32 tensor, ln(brightness) minus its mean on the ring, -6 .. 6,
                        filled behind the prominences and in the moon
@@ -175,7 +175,6 @@ def even_out(merged, image_infos):
       prominences      (H, W) bool array, True on prominences
       signal_fraction  (H, W) float32 tensor, see _signal_fraction
     """
-    rings = Rings(merged.shape, *_moon_disk(merged, image_infos), cuda_device())
     img = torch.from_numpy(merged).to(rings.distance.device)
     no_data = img == NO_DATA
     img = torch.where(no_data, 0.0, img)
@@ -183,7 +182,7 @@ def even_out(merged, image_infos):
 
     log_all = _subtract_glow(img, rings, log_median)
     prominences = find_prominences(log_all, no_data, rings)
-    log_corona = _fill_corona(log_all, prominences, rings)
+    log_corona = fill_corona(log_all, prominences, rings)
 
     ring_mean = rings.to_image(rings.mean_profile(log_corona))
     evened_corona = (log_corona - ring_mean).clamp(-6, 6)
