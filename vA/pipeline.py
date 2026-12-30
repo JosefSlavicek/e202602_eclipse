@@ -4,8 +4,8 @@
 For now this finds the lights/ frames and prints the per-exposure-time groups, fits the
 dark-current model from darks/ and the flat-field model from flats/, saves the corrected
 lights, finds the moon in them, aligns them, measures how bright each is compared with the
-others, measures the moon's edge exactly, merges the lights into one image, and turns that into
-a gray image that shows the whole corona. Later stages layer on top.
+others, measures the moon's edge exactly, merges the lights into one image, turns that into a
+gray image that shows the whole corona, and sharpens it. Later stages layer on top.
 """
 
 import argparse
@@ -35,17 +35,25 @@ from eclipse_vA.inputs import (
 )
 from eclipse_vA.brightness import measure_gains
 from eclipse_vA.darkcal import fit_dark_model, print_report
+from eclipse_vA.evening import moon_rings
 from eclipse_vA.flatcal import fit_flat_model, print_report as print_flat_report
 from eclipse_vA.gray import make_gray
 from eclipse_vA.lightprep import prepare_lights
-from eclipse_vA.merge import merge_lights
+from eclipse_vA.merge import NO_DATA, merge_lights
 from eclipse_vA.moon import detect_moons
 from eclipse_vA.moon_edge import measure_dimming, refine_moons
 from eclipse_vA.register import register_lights
+from eclipse_vA.sharpen import sharpen
 
 DEFAULT_NEF_DIR = Path("/home/slavik/e202602_eclipse/my_raws")
 # Intermediate files, about 40 GB. Every run overwrites them.
 WORKDIR = Path("/home/slavik/tmp/eclipse_vA_run")
+
+
+def _save_png(img, path):
+    """Save an (H, W) array with values 0 .. 1."""
+    Image.fromarray((img * 255).astype(np.uint8)).save(path)
+    print(f"Image saved in {path}")
 
 
 def main():
@@ -86,10 +94,11 @@ def main():
     np.save(WORKDIR / "merged.npy", merged)
     print(f"Merged image saved in {WORKDIR / 'merged.npy'}")
 
-    # The sharpening will need the corona and the prominences separately.
-    gray, _corona, _prominences = make_gray(merged, image_infos)
-    Image.fromarray((gray * 255).astype(np.uint8)).save(WORKDIR / "gray.png")
-    print(f"Gray image saved in {WORKDIR / 'gray.png'}")
+    rings = moon_rings(merged, image_infos)
+    gray, corona, prominences = make_gray(merged, rings)
+    _save_png(gray, WORKDIR / "gray.png")
+    sharpened = sharpen(corona, prominences, merged == NO_DATA, rings)      # about 25 minutes
+    _save_png(sharpened, WORKDIR / "sharpened.png")
 
 
 if __name__ == "__main__":

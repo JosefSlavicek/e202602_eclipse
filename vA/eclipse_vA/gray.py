@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from scipy.ndimage import distance_transform_edt
 
 from eclipse_vA.contrast import reduce_contrast
-from eclipse_vA.evening import FILL_MARGIN_PX, even_out, fill_corona, moon_rings
+from eclipse_vA.evening import FILL_MARGIN_PX, even_out, fill_corona
 from eclipse_vA.merge import NO_DATA
 from eclipse_vA.prominences import GROW_PX
 from eclipse_vA.rings import smooth_profile
@@ -137,11 +137,11 @@ def _darken_dark_areas(gray, rings):
     return (gray - too_bright * x * x * (1 + DARK_KNEE) / (x + DARK_KNEE)).clamp(0, 1)
 
 
-def make_gray(merged, image_infos):
+def make_gray(merged, rings):
     """All four steps.
 
-    merged:       (H, W) float32 array, brightness, NO_DATA where unknown
-    image_infos:  list of ImageInfo, the merged lights
+    merged:  (H, W) float32 array, brightness, NO_DATA where unknown
+    rings:   Rings, from evening.moon_rings
     returns:
       gray         (H, W) float32 array, 0 .. 1, the finished image, the moon is 0
       corona       (H, W) float32 array, 0 .. 1, the same without prominences, continued behind
@@ -149,7 +149,6 @@ def make_gray(merged, image_infos):
       prominences  (H, W) float32 array, what to add to `corona` for the finished image: the
                    prominences, and the details right at the moon; can be negative
     """
-    rings = moon_rings(merged, image_infos)
     no_data = torch.from_numpy(merged == NO_DATA).to(rings.distance.device)
     evened_corona, evened_all, is_prominence, signal_fraction = even_out(merged, rings)
 
