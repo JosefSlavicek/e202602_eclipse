@@ -27,7 +27,8 @@ groups), fits the dark-current model from `darks/` and the flat-field model from
 saves every light corrected, with its overburn mask and merge weight, finds the moon in each,
 aligns all lights by their corona, measures how bright each light is compared with the others,
 measures the moon's edge exactly, and merges the lights into one image, saved as `merged.npy`:
-brightness per second, not yet processed for viewing.
+brightness per second, not yet processed for viewing. `evening.py` can already even out the
+brightness of the corona, but the pipeline does not call it yet.
 
 **What v9 does, in brief (the target behavior):** decode NEF raws, calibrate + dark/flat
 correct, register cross-exposure, merge on one physical brightness scale with the moon
