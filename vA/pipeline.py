@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vA -- clean-room rebuild of the eclipse pipeline: from the raw photos to the finished pictures.
+"""vA eclipse pipeline: from the raw photos to the finished pictures.
 
 It fits the dark-current model from darks/ and the flat-field model from flats/, saves the
 corrected lights, finds the moon in them, aligns them, measures how bright each is compared with
@@ -48,8 +48,7 @@ from eclipse_vA.register import register_lights
 from eclipse_vA.sharpen import sharpen
 
 DEFAULT_NEF_DIR = Path("/home/slavik/e202602_eclipse/my_raws")
-# Intermediate files, about 40 GB. Every run overwrites them.
-WORKDIR = Path("/home/slavik/tmp/eclipse_vA_run")
+DEFAULT_WORKDIR = Path("/home/slavik/tmp/eclipse_vA_run")
 
 
 def _save_png(img, path):
@@ -63,6 +62,11 @@ def main():
     ap.add_argument(
         "--nef-dir", type=Path, default=DEFAULT_NEF_DIR,
         help="Folder holding lights/, darks/ and flats/ (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--workdir", type=Path, default=DEFAULT_WORKDIR,
+        help="Folder for everything this script saves, about 40 GB. Every run overwrites it "
+             "(default: %(default)s)",
     )
     args = ap.parse_args()
 
@@ -80,7 +84,7 @@ def main():
     flat_model = fit_flat_model(Path(args.nef_dir) / "flats", dark_model=dark_model)
     print_flat_report(flat_model)
 
-    lights_dir = WORKDIR / "lights"
+    lights_dir = args.workdir / "lights"
     prepare_lights(image_infos, lights_dir, dark_model, flat_model)
     print(f"Prepared lights saved in {lights_dir}")
 
@@ -93,19 +97,19 @@ def main():
     refine_moons(image_infos, lights_dir)
     edge_brightness_profile = measure_dimming(image_infos, lights_dir)
     merged = merge_lights(image_infos, lights_dir, edge_brightness_profile)
-    np.save(WORKDIR / "merged.npy", merged)
-    print(f"Merged image saved in {WORKDIR / 'merged.npy'}")
+    np.save(args.workdir / "merged.npy", merged)
+    print(f"Merged image saved in {args.workdir / 'merged.npy'}")
 
     rings = moon_rings(merged, image_infos)
     gray, corona, prominences = make_gray(merged, rings)
-    _save_png(gray, WORKDIR / "gray.png")
+    _save_png(gray, args.workdir / "gray.png")
     sharpened = sharpen(corona, prominences, merged == NO_DATA, rings)      # about 25 minutes
-    _save_png(sharpened, WORKDIR / "sharpened.png")
+    _save_png(sharpened, args.workdir / "sharpened.png")
 
     colors = merge_colors(image_infos, lights_dir, args.nef_dir / "darks", edge_brightness_profile)
     looks = make_looks(sharpened, colors, merged, rings, image_infos[0].path)
     for name, img in looks.items():
-        _save_png(img, WORKDIR / f"{name}.png")
+        _save_png(img, args.workdir / f"{name}.png")
 
 
 if __name__ == "__main__":
