@@ -1,6 +1,6 @@
 # My attempt to capture and process Solar eclipse images
 
-<a href="results/dusk_glow_soft.png">
+<a href="results/dusk_glow_soft_crop.png">
   <img src="results/dusk_glow_soft_crop.png" width="100%" alt="Processed solar eclipse composite">
 </a>
 
