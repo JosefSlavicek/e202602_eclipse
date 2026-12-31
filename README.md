@@ -6,7 +6,7 @@
 
 As a hobby project, I tried my first astrophotography: capturing and processing images of the total solar eclipse of August 12th, 2026, from Trigaza Norte o La Zapatera, Spain. The picture above is merged from many photos with exposure times from 1/8000 s to 0.77 s. There are [other versions](results/) of it.
 
-All my raw photos are freely [available on Zenodo](https://doi.org/10.5281/zenodo.25825406).
+All the input data (raw photos) are freely [available on Zenodo](https://doi.org/10.5281/zenodo.25825406).
 
 **Start with the notebook [`vA/pipeline.ipynb`](vA/pipeline.ipynb).** It explains the whole processing step by step, with pictures, and you can read it without running anything.
 
