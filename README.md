@@ -8,7 +8,7 @@ As a hobby project, I tried my first astrophotography: capturing and processing 
 
 All the input data (raw photos) are freely [available on Zenodo](https://doi.org/10.5281/zenodo.25825406).
 
-**Start with the notebook [`vA/pipeline.ipynb`](vA/pipeline.ipynb).** It explains the whole processing step by step, with pictures, and you can read it without running anything.
+To understand the processing, start with the notebook [`vA/pipeline.ipynb`](vA/pipeline.ipynb). It explains the whole pipeline step by step, with pictures, and you can read it without running anything.
 
 I consider the result acceptable, but there's still room for improvement:
 
