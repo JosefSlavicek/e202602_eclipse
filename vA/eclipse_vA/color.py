@@ -68,7 +68,7 @@ def _merge(image_infos, lights_dir, dark_model, edge_brightness_profile, color_s
     total = torch.zeros(bias.shape, device=device, dtype=torch.float64)
     total_weight = torch.zeros_like(total)
     for ii in tqdm.tqdm(image_infos, desc="merge colors"):
-        rgb = torch.from_numpy(_decode(ii.path)).to(device)
+        rgb = torch.from_numpy(dark_model.repair(_decode(ii.path))).to(device)
         saturated = (rgb.amax(dim=2) >= SATURATED).float()
         saturated = F.max_pool2d(saturated[None], 2 * SATURATED_MARGIN_PX + 1, stride=1,
                                  padding=SATURATED_MARGIN_PX)[0]

@@ -8,6 +8,11 @@ estimate than any single exposure time's few frames.
 No shutter correction is fitted here, on purpose. We always subtract `bias + rate * t` from a
 frame reporting that same `t`, so whatever the reported time's error is, it's the same error
 on the dark and the light frame, and it cancels out of the subtraction.
+
+For a few very hot pixels the line doesn't fit: their dark signal grows fast, and drops to almost
+nothing at long exposure times (most likely the camera repairs them itself there). Subtracting
+the line would leave bright or dark dots. These bad pixels are replaced by the mean of their
+neighbors instead (`DarkModel.repair`), in every photo that is used.
 """
 
 from dataclasses import dataclass
@@ -19,6 +24,11 @@ import tqdm
 from eclipse_vA.inputs import enumerate_frames, decode_nef_linear, get_info_from_exif
 
 MIN_DARK_FRAMES = 3
+# A pixel is bad if the line misses its values by more than this (rms, white is 1). Normal pixels
+# are at about 0.00004, that is just noise.
+MAX_MISFIT = 0.0005
+# A bad pixel gets the mean of the good pixels up to this far away.
+REPAIR_REACH_PX = 2
 
 
 @dataclass
@@ -27,9 +37,30 @@ class DarkModel:
 
     bias: np.ndarray          # (H, W) or (H, W, 3) float32, signal at t = 0
     rate: np.ndarray          # the same shape, signal per second
+    bad: np.ndarray           # (H, W) bool, True where the line doesn't fit
     exposures: np.ndarray     # (n_exposures,) distinct reported exposure times used
     n_frames: int
     residual_rms: float       # rms of (measured - bias - rate*t) over all fitted frames
+
+    def repair(self, img):
+        """Replace the bad pixels of a photo. Must be done before the dark is subtracted.
+
+        img:      (H, W) or (H, W, 3) float array
+        returns:  a repaired copy
+        """
+        return _repair(img, self.bad)
+
+
+def _repair(img, bad):
+    """A copy of `img` where every bad pixel is the mean of the good pixels around it."""
+    repaired = img.copy()
+    reach = REPAIR_REACH_PX
+    for i, j in np.argwhere(bad):
+        around = np.s_[max(i - reach, 0):i + reach + 1, max(j - reach, 0):j + reach + 1]
+        good = ~bad[around]
+        assert good.any(), f"no good pixel around the bad pixel ({i}, {j})"
+        repaired[i, j] = img[around][good].mean(axis=0)
+    return repaired
 
 
 def fit_dark_model_from_stack(times, frames):
@@ -37,6 +68,8 @@ def fit_dark_model_from_stack(times, frames):
 
     `times`: reported exposure times, one per frame. `frames`: iterable of arrays, all of
     the same shape: (H, W), or (H, W, 3) for colors.
+    Returns bias, rate, and misfit: how much the line misses the values of each pixel (rms). All
+    have the shape of a frame.
     """
     times = np.asarray(times, dtype=np.float64)
     n = times.shape[0]
@@ -68,9 +101,9 @@ def fit_dark_model_from_stack(times, frames):
     rate = (S0 * Sty - S1 * Sy) / det
     sse = np.maximum(Syy - bias * Sy - rate * Sty, 0.0)   # >= 0 up to float error
     dof = max(n - 2, 1)
-    rms = float(np.sqrt(np.mean(sse / dof)))
+    misfit = np.sqrt(sse / dof)
 
-    return bias.astype(np.float32), rate.astype(np.float32), rms
+    return bias.astype(np.float32), rate.astype(np.float32), misfit
 
 
 def fit_dark_model(dark_dir, decode=decode_nef_linear):
@@ -87,10 +120,16 @@ def fit_dark_model(dark_dir, decode=decode_nef_linear):
         for f in tqdm.tqdm(files, desc="dark decode"):
             yield decode(f)
 
-    bias, rate, rms = fit_dark_model_from_stack(times, _decoded_frames())
+    bias, rate, misfit = fit_dark_model_from_stack(times, _decoded_frames())
+    bad = misfit > MAX_MISFIT
+    if bad.ndim == 3:
+        bad = bad.any(axis=2)       # bad in one color is bad in all
     exposures = np.asarray(sorted(set(np.round(times, 9))), dtype=np.float64)
     return DarkModel(
-        bias=bias, rate=rate, exposures=exposures, n_frames=len(files), residual_rms=rms,
+        # The photos are repaired before the dark is subtracted, so the dark has to be, too.
+        bias=_repair(bias, bad), rate=_repair(rate, bad), bad=bad,
+        exposures=exposures, n_frames=len(files),
+        residual_rms=float(np.sqrt(np.mean(misfit ** 2))),
     )
 
 
@@ -105,5 +144,7 @@ def print_report(model):
     hot = model.rate > (model.rate.mean() + 10.0 * model.rate.std())
     print(f"darkcal: {int(hot.sum())} pixels ({hot.mean():.4%}) at >10 sigma dark-current "
           f"rate (hot pixels)")
+    print(f"darkcal: {int(model.bad.sum())} bad pixels (the line doesn't fit), replaced by the "
+          f"mean of their neighbors")
     print(f"darkcal: residual rms {model.residual_rms:.6f} (decoded [0,1] units, unexplained "
           f"by the linear fit)")

@@ -1,13 +1,13 @@
 """Prepare the lights (the eclipse photos) for everything that follows.
 
 Each light is decoded once and saved as one .npz file with three (H, W) arrays:
-  corrected  float32, brightness after dark subtraction and flat correction
+  corrected  float32, brightness after repair of bad pixels, dark subtraction and flat correction
   overburn   bool, True at and right next to saturated pixels: the real brightness is lost
   weight     float32, how much to trust the pixel when frames are merged
 
-`overburn` and `weight` are measured before the corrections, which could move a pixel across
-the saturation limit. They look at the brightest of R, G, B: in the corona G saturates long
-before the mean of the three does.
+`overburn` and `weight` are measured before the dark and flat corrections, which could move a
+pixel across the saturation limit. They look at the brightest of R, G, B: in the corona G
+saturates long before the mean of the three does.
 """
 
 from pathlib import Path
@@ -61,8 +61,8 @@ def prepare_lights(image_infos, out_dir, dark_model, flat_model):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for ii in tqdm.tqdm(image_infos, desc="prepare lights"):
-        rgb = decode_nef_rgb(ii.path)
-        brightest = rgb.max(axis=2).astype(np.float32) / 65535.0
+        rgb = dark_model.repair(decode_nef_rgb(ii.path).astype(np.float32))
+        brightest = rgb.max(axis=2) / 65535.0
         np.savez(
             _light_path(out_dir, ii),
             corrected=_correct(rgb_to_gray(rgb), ii.exposure_time, dark_model, flat_model),

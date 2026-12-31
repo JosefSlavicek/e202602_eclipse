@@ -145,7 +145,7 @@ def show_flat_effect(flat_dir, image_infos, dark_model, flat_model, center):
 
     Only a small square around `center`."""
     def mean_of(paths, exposure_time):
-        mean = np.mean([decode_nef_linear(path) for path in paths], axis=0)
+        mean = dark_model.repair(np.mean([decode_nef_linear(path) for path in paths], axis=0))
         return mean - dark_model.bias - dark_model.rate * exposure_time
 
     def details(img):

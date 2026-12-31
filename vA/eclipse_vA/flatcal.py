@@ -5,7 +5,8 @@ neighborhood there shows a defect of the camera, not of the scene. In our case t
 mostly the grid; there is essentially no dust.
 
 Fitting, from the flats (`fit_flat_model`):
-  1. Average the frames of each exposure time, leaving out overburned (saturated) samples.
+  1. Repair the bad pixels (darkcal.py) of each frame.
+     Average the frames of each exposure time, leaving out overburned (saturated) samples.
      Subtract the dark signal, i.e. what the sensor reports without any light (darkcal.py).
   2. Blur the average. `blurred` is what the pixel would read without its defect, and
      `corr = blurred - average` is what must be added to the pixel to get there.
@@ -273,13 +274,14 @@ def fit_flat_model_from_stack(times, frames, dark_model=None):
     )
 
 
-def fit_flat_model(flat_dir, dark_model=None):
+def fit_flat_model(flat_dir, dark_model):
     """Decode every flat NEF in `flat_dir` and fit the model."""
     files = enumerate_frames(Path(flat_dir))
     assert files, f"no flat NEFs found in {flat_dir}"
 
     times = [get_info_from_exif(f)[0] for f in files]
-    frames = (decode_nef_linear(f) for f in tqdm.tqdm(files, desc="flat decode"))
+    frames = (dark_model.repair(decode_nef_linear(f))
+              for f in tqdm.tqdm(files, desc="flat decode"))
     return fit_flat_model_from_stack(times, frames, dark_model=dark_model)
 
 
