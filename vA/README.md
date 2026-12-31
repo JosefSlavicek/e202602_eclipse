@@ -32,6 +32,8 @@ saves that as `gray.png`. Then it sharpens the fine structures: `sharpened.png`.
 the lights once more in color, and saves the finished pictures: `daylight.png`, and
 `dusk_glow_soft.png`, `dusk_glow_medium.png` and `dusk_glow_strong.png`.
 
+`pipeline.ipynb` does the same step by step, with explanations and pictures.
+
 **What v9 does, in brief (the target behavior):** decode NEF raws, calibrate + dark/flat
 correct, register cross-exposure, merge on one physical brightness scale with the moon
 blanked, normalize and sharpen the composite, and save RGB/display outputs — all
